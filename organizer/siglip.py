@@ -1,4 +1,4 @@
-"""SigLIP2 vision embedder and C:\\Backups\\Pictures reference index."""
+"""SigLIP2 vision embedder and library character reference index."""
 
 from __future__ import annotations
 
@@ -100,7 +100,7 @@ def _evenly_spaced(items: list[Path], limit: int) -> list[Path]:
 
 
 class PicturesReferenceIndex:
-    """Cosine-similarity index over sampled images from C:\\Backups\\Pictures character folders."""
+    """Cosine-similarity index over sampled images from library character folders."""
 
     def __init__(
         self,
@@ -115,15 +115,19 @@ class PicturesReferenceIndex:
         for idx, folder in enumerate(folders):
             self.folder_indices.setdefault(folder, []).append(idx)
 
-    @classmethod
-    def build_or_load(
-        cls,
+    @staticmethod
+    def _plan_targets(
         pictures_dir: Path,
         taxonomy: FolderTaxonomy,
-        embedder: SigLIP2Embedder,
-        max_ref_per_folder: int = MAX_REF_PER_FOLDER,
-        cache_dir: Path = CACHE_DIR,
-    ) -> "PicturesReferenceIndex":
+        max_ref_per_folder: int,
+        cache_dir: Path,
+    ) -> tuple[
+        Path,
+        Path,
+        list[dict[str, Any]],
+        list[np.ndarray],
+        list[tuple[str, str, Path, int, int]],
+    ]:
         cache_dir.mkdir(parents=True, exist_ok=True)
         npz_path = cache_dir / "pictures_siglip2_index.npz"
         meta_path = cache_dir / "pictures_siglip2_meta.json"
@@ -147,7 +151,6 @@ class PicturesReferenceIndex:
             except Exception:
                 existing_map = {}
 
-        # Select deterministic reference images per character folder
         targets: list[tuple[str, str, Path, int, int]] = []
         for folder in taxonomy.character_folders:
             folder_path = pictures_dir / folder
@@ -175,6 +178,34 @@ class PicturesReferenceIndex:
             else:
                 pending.append((rel, folder, p, sz, mtime_ns))
 
+        return npz_path, meta_path, kept_records, kept_vecs, pending
+
+    @classmethod
+    def count_pending(
+        cls,
+        pictures_dir: Path,
+        taxonomy: FolderTaxonomy,
+        max_ref_per_folder: int = MAX_REF_PER_FOLDER,
+        cache_dir: Path = CACHE_DIR,
+    ) -> int:
+        """Return how many sampled library reference images are missing or changed vs cache."""
+        _, _, _, _, pending = cls._plan_targets(pictures_dir, taxonomy, max_ref_per_folder, cache_dir)
+        return len(pending)
+
+    @classmethod
+    def build_or_load(
+        cls,
+        pictures_dir: Path,
+        taxonomy: FolderTaxonomy,
+        embedder: SigLIP2Embedder | None = None,
+        max_ref_per_folder: int = MAX_REF_PER_FOLDER,
+        cache_dir: Path = CACHE_DIR,
+        embedder_factory: Any = None,
+    ) -> "PicturesReferenceIndex":
+        npz_path, meta_path, kept_records, kept_vecs, pending = cls._plan_targets(
+            pictures_dir, taxonomy, max_ref_per_folder, cache_dir
+        )
+
         def save_checkpoint() -> None:
             if not kept_vecs:
                 return
@@ -188,23 +219,24 @@ class PicturesReferenceIndex:
             tmp_meta.replace(meta_path)
 
         if pending:
+            active_embedder = embedder or (embedder_factory() if embedder_factory else SigLIP2Embedder())
             print(
-                f"Indexing {len(pending)} new/changed Pictures reference images "
-                f"({len(kept_records)} cached) using {embedder.provider}..."
+                f"Indexing {len(pending)} new/changed library reference images "
+                f"({len(kept_records)} cached) using {active_embedder.provider}..."
             )
             batch_imgs: list[Image.Image] = []
             batch_meta: list[tuple[str, str, int, int]] = []
             processed_since_save = 0
 
-            for rel, folder, p, sz, mtime_ns in tqdm(pending, desc="Pictures SigLIP2", unit="img"):
+            for rel, folder, p, sz, mtime_ns in tqdm(pending, desc="Library SigLIP2", unit="img"):
                 frames = load_frames(p, max_video_frames=1, max_gif_frames=1)
                 if not frames:
                     continue
                 batch_imgs.append(frames[0])
                 batch_meta.append((rel, folder, sz, mtime_ns))
 
-                if len(batch_imgs) >= embedder.batch_size:
-                    embs = embedder.embed_images(batch_imgs)
+                if len(batch_imgs) >= active_embedder.batch_size:
+                    embs = active_embedder.embed_images(batch_imgs)
                     for idx, (r_rel, r_folder, r_sz, r_mt) in enumerate(batch_meta):
                         kept_records.append(
                             {"rel_path": r_rel, "folder": r_folder, "size": r_sz, "mtime_ns": r_mt}
@@ -218,7 +250,7 @@ class PicturesReferenceIndex:
                         processed_since_save = 0
 
             if batch_imgs:
-                embs = embedder.embed_images(batch_imgs)
+                embs = active_embedder.embed_images(batch_imgs)
                 for idx, (r_rel, r_folder, r_sz, r_mt) in enumerate(batch_meta):
                     kept_records.append(
                         {"rel_path": r_rel, "folder": r_folder, "size": r_sz, "mtime_ns": r_mt}

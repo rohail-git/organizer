@@ -10,8 +10,9 @@ A 100% local, privacy-first AI media organizer that identifies characters in uns
 ## Features
 
 - **Dual Local AI Classification (ONNX DirectML / CPU):**
-  - **WD14 Tagger (`SmilingWolf/wd-eva02-large-tagger-v3`):** Detects female characters, multi-character crossovers, and Danbooru character tags with confidence scores.
+  - **WD14 Tagger (`SmilingWolf/wd-eva02-large-tagger-v3`):** Detects characters, multi-character crossovers, and Danbooru character tags with confidence scores.
   - **SigLIP2 Reference Index (`onnx-community/siglip2-base-patch16-384-ONNX`):** Embeds sampled reference images from your existing `<Character> <Franchise>` folders to match Western comics, live-action, and brand-new characters.
+  - **Smart Incremental Rescan:** Checks for new, modified, or removed files before loading AI models—skipping model startup entirely when up-to-date and only running AI on changed files (unless **Force full rescan** is checked).
   - **Filename & Franchise Hints:** Parses descriptive titles/tags while avoiding false collapses across multi-character franchises.
   - **Exact SHA-256 Deduplication:** Detects files already present in your destination library as well as internal duplicates.
   - **Video & GIF Support:** Samples frames via PyAV (`av`) without requiring a separate system `ffmpeg` install.
@@ -62,10 +63,10 @@ uv sync --python 3.12
 
 ### 2. Run an AI Scan (Dry-Run — Moves Zero Files)
 
-Set your folders via CLI flags or environment variables (`ORGANIZER_PICTURES_DIR`, `ORGANIZER_CCC_DIR`):
+Set your folders via CLI flags or environment variables (`ORGANIZER_LIBRARY_DIR`, `ORGANIZER_SOURCE_DIR`):
 
 ```powershell
-uv run python -m organizer.cli scan --pictures "C:\Backups\Pictures" --ccc "C:\Backups\Downloads\CCC"
+uv run python -m organizer.cli scan --pictures "path\to\library" --ccc "path\to\unsorted"
 ```
 
 This caches embeddings in `cache/` and generates `output/plan.json` + thumbnails in `output/thumbs/`.

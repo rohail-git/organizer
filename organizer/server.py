@@ -233,6 +233,11 @@ def _build_live_plan(state: AppState) -> dict[str, Any]:
         src = _safe_child_path(state.ccc_dir, rel)
         if src is None or not src.is_file():
             continue
+        if it.get("bucket") not in BUCKET_ORDER:
+            it["bucket"] = "unidentified"
+        if "subject_score" not in it:
+            legacy_keys = [k for k in list(it.keys()) if k.endswith("_score") and k != "subject_score"]
+            it["subject_score"] = it.pop(legacy_keys[0], 0.0) if legacy_keys else 0.0
         live_items.append(it)
 
     undo_stack = _read_json(state.undo_path, [])
@@ -240,6 +245,8 @@ def _build_live_plan(state: AppState) -> dict[str, Any]:
     plan["items"] = live_items
     plan["summary"] = _recompute_summary(live_items, existing)
     plan["undo_count"] = len(undo_stack)
+    plan["source_name"] = state.ccc_dir.name or str(state.ccc_dir)
+    plan["library_name"] = state.pictures_dir.name or str(state.pictures_dir)
     plan["ccc_dir"] = str(state.ccc_dir)
     plan["pictures_dir"] = str(state.pictures_dir)
     return plan
@@ -311,7 +318,12 @@ def _execute_single_move(
     }
 
 
-def _start_background_scan(state: AppState, source_dir: Path, pictures_dir: Path) -> dict[str, Any]:
+def _start_background_scan(
+    state: AppState,
+    source_dir: Path,
+    pictures_dir: Path,
+    force_full: bool = False,
+) -> dict[str, Any]:
     with state.scan_lock:
         if state.scan_state.get("running"):
             raise RuntimeError("Scan already in progress")
@@ -360,6 +372,7 @@ def _start_background_scan(state: AppState, source_dir: Path, pictures_dir: Path
                 limit=None,
                 progress_cb=on_progress,
                 output_dir=state.output_dir,
+                force_full=force_full,
             )
             with state.scan_lock:
                 state.scan_state["running"] = False
@@ -522,6 +535,8 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                         HTTPStatus.OK,
                         {
                             "ok": True,
+                            "source_name": state.ccc_dir.name or str(state.ccc_dir),
+                            "library_name": state.pictures_dir.name or str(state.pictures_dir),
                             "ccc_dir": str(state.ccc_dir),
                             "pictures_dir": str(state.pictures_dir),
                             "remaining_count": plan["summary"]["total_files"],
@@ -718,7 +733,8 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                     return
 
                 try:
-                    snapshot = _start_background_scan(state, src_res, pic_res)
+                    force_full = bool(body.get("force_full", False))
+                    snapshot = _start_background_scan(state, src_res, pic_res, force_full=force_full)
                     self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "started": True, "scan_state": snapshot})
                 except RuntimeError as exc:
                     self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})

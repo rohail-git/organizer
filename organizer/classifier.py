@@ -15,8 +15,8 @@ from .config import (
     SIGLIP_REVIEW_THRESHOLD,
     VIDEO_EXTS,
     WD14_AUTO_THRESHOLD,
-    WD14_FEMALE_THRESHOLD,
     WD14_REVIEW_THRESHOLD,
+    WD14_SUBJECT_THRESHOLD,
 )
 from .taxonomy import FolderTaxonomy
 
@@ -24,12 +24,12 @@ BUCKET_ORDER = [
     "auto_existing",
     "propose_new_folder",
     "review_needed",
-    "non_female_or_unidentified",
+    "unidentified",
     "duplicate_in_pictures",
     "duplicate_in_ccc",
 ]
 
-NON_FEMALE_CHAR_TAGS = {
+EXCLUDED_CHAR_TAGS = {
     "link",
     "spider-man",
     "leon_s._kennedy",
@@ -59,12 +59,12 @@ NON_FEMALE_CHAR_TAGS = {
 }
 
 
-def _is_non_female_tag(tag: str | None) -> bool:
+def _is_excluded_tag(tag: str | None) -> bool:
     if not tag:
         return False
     low = tag.lower()
     return (
-        low in NON_FEMALE_CHAR_TAGS
+        low in EXCLUDED_CHAR_TAGS
         or "_(male)" in low
         or low.startswith("male_")
     )
@@ -83,7 +83,7 @@ class PlanItem:
     is_new_folder: bool
     confidence: float
     reason: str
-    female_score: float
+    subject_score: float
     wd14_characters: list[list[Any]]
     wd14_general: list[list[Any]]
     siglip_top3: list[dict[str, Any]]
@@ -117,8 +117,8 @@ def classify_item(
             target_folder="",
             is_new_folder=False,
             confidence=1.0,
-            reason=f"Exact SHA-256 match already in Pictures: {dup_info['in_pictures'][rel_path]}",
-            female_score=0.0,
+            reason=f"Exact SHA-256 match already in Library: {dup_info['in_pictures'][rel_path]}",
+            subject_score=0.0,
             wd14_characters=[],
             wd14_general=[],
             siglip_top3=[],
@@ -139,8 +139,8 @@ def classify_item(
             target_folder="",
             is_new_folder=False,
             confidence=1.0,
-            reason=f"Exact SHA-256 duplicate of {dup_info['in_ccc'][rel_path]} in CCC",
-            female_score=0.0,
+            reason=f"Exact SHA-256 duplicate of {dup_info['in_ccc'][rel_path]} in source folder",
+            subject_score=0.0,
             wd14_characters=[],
             wd14_general=[],
             siglip_top3=[],
@@ -150,7 +150,11 @@ def classify_item(
         )
 
     wd = wd14_res or {}
-    female_score = float(wd.get("female_score", 0.0))
+    subject_score = float(
+        wd.get("subject_score")
+        if "subject_score" in wd
+        else max(float(wd.get("single_girl_score", 0.0)), float(wd.get("multi_girl_score", 0.0)))
+    )
     male_score = float(wd.get("male_score", 0.0))
     no_humans = float(wd.get("no_humans_score", 0.0))
     wd_chars: list[list[Any]] = wd.get("characters", [])
@@ -202,7 +206,7 @@ def classify_item(
     sig1_score = float(siglip_top[0]["score"]) if siglip_top else 0.0
     sig_top3_folders = {x["folder"]: float(x["score"]) for x in siglip_top[:3]}
 
-    female_present = female_score >= WD14_FEMALE_THRESHOLD
+    subject_present = subject_score >= WD14_SUBJECT_THRESHOLD
     real_photo_fallback = (
         no_humans < 0.50
         and male_score < 0.60
@@ -231,7 +235,7 @@ def classify_item(
             is_new_folder=is_new,
             confidence=round(conf, 4),
             reason=reason,
-            female_score=round(female_score, 4),
+            subject_score=round(subject_score, 4),
             wd14_characters=wd_chars,
             wd14_general=wd_gen,
             siglip_top3=siglip_top[:3],
@@ -241,7 +245,7 @@ def classify_item(
         )
 
     # Guard: multi-character crossover goes to review
-    if (female_present or female_score >= 0.25) and multi_char_conflict:
+    if (subject_present or subject_score >= 0.25) and multi_char_conflict:
         guess = top_char_folder or hint_folder or sig1_folder or ""
         return make_item(
             "review_needed",
@@ -254,7 +258,7 @@ def classify_item(
         )
 
     # 1. Auto-match to existing folder
-    if female_present or real_photo_fallback:
+    if subject_present or real_photo_fallback:
         # Criterion 1: WD14 top character >= 0.65 maps to existing folder
         if top_char_folder and top_char_score >= WD14_AUTO_THRESHOLD:
             return make_item(
@@ -323,13 +327,13 @@ def classify_item(
                     f"SigLIP2 match ({sig1_score:.2f}, margin {siglip_margin:.2f}) -> '{sig1_folder}'",
                 )
 
-    # 2. Propose new <Character> <Franchise> folder for strong unmapped female character
+    # 2. Propose new <Character> <Franchise> folder for strong unmapped character
     if (
-        female_present
+        subject_present
         and top_char_tag
         and top_char_folder is None
         and top_char_score >= WD14_AUTO_THRESHOLD
-        and not _is_non_female_tag(top_char_tag)
+        and not _is_excluded_tag(top_char_tag)
     ):
         proposed = taxonomy.propose_new_folder_name(top_char_tag)
         if proposed:
@@ -347,9 +351,9 @@ def classify_item(
                 + (f"new folder '{target}'" if is_new else f"existing '{target}'"),
             )
 
-    # 3. Review needed: moderate female evidence or filename/SigLIP hints
-    if female_score >= 0.25 or hint_folder is not None or (sig1_score >= SIGLIP_REVIEW_THRESHOLD and no_humans < 0.65):
-        if top_char_score >= WD14_REVIEW_THRESHOLD and top_char_tag and not _is_non_female_tag(top_char_tag):
+    # 3. Review needed: moderate subject evidence or filename/SigLIP hints
+    if subject_score >= 0.25 or hint_folder is not None or (sig1_score >= SIGLIP_REVIEW_THRESHOLD and no_humans < 0.65):
+        if top_char_score >= WD14_REVIEW_THRESHOLD and top_char_tag and not _is_excluded_tag(top_char_tag):
             if top_char_folder:
                 guess = top_char_folder
                 is_new = False
@@ -373,20 +377,20 @@ def classify_item(
         else:
             guess = sig1_folder or ""
             is_new = False
-            conf = max(female_score, sig1_score)
-            reason = f"Female detected (female={female_score:.2f}) but character uncertain"
+            conf = max(subject_score, sig1_score)
+            reason = f"Subject detected (score={subject_score:.2f}) but character uncertain"
 
         return make_item("review_needed", "review", False, guess, is_new, conf, reason)
 
-    # 4. Non-female or unidentified
+    # 4. Unidentified or excluded
     return make_item(
-        "non_female_or_unidentified",
+        "unidentified",
         "keep",
         False,
         "",
         False,
-        max(no_humans, male_score, 1.0 - female_score),
-        f"Low female score ({female_score:.2f}, male={male_score:.2f}, no_humans={no_humans:.2f})",
+        max(no_humans, male_score, 1.0 - subject_score),
+        f"Low subject score ({subject_score:.2f}, male={male_score:.2f}, no_humans={no_humans:.2f})",
     )
 
 
@@ -443,7 +447,7 @@ def generate_review_html(plan_payload: dict[str, Any], html_path: Path) -> None:
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>CCC Female Character Sort Review</title>
+<title>Character Sort Review</title>
 <style>
   :root {{
     --bg: #0f1117;
@@ -493,7 +497,7 @@ def generate_review_html(plan_payload: dict[str, Any], html_path: Path) -> None:
 <header>
   <div class="title-row">
     <div>
-      <h1>CCC Female Character Sort Review</h1>
+      <h1>Character Sort Review</h1>
       <div class="meta">WD14: {html.escape(str(meta.get('wd14_provider', '?')))} | SigLIP2: {html.escape(str(meta.get('siglip_provider', '?')))} | Total: {plan_payload['summary']['total_files']} files</div>
     </div>
     <button class="btn primary" id="downloadBtn">Download Approved Plan JSON</button>
@@ -502,7 +506,7 @@ def generate_review_html(plan_payload: dict[str, Any], html_path: Path) -> None:
     <div class="kpi"><b>{counts.get('auto_existing', 0)}</b>Auto Existing</div>
     <div class="kpi"><b>{counts.get('propose_new_folder', 0)}</b>New Folders ({len(plan_payload['summary']['proposed_new_folders'])})</div>
     <div class="kpi"><b>{counts.get('review_needed', 0)}</b>Review Needed</div>
-    <div class="kpi"><b>{counts.get('non_female_or_unidentified', 0)}</b>Non-Female / Keep</div>
+    <div class="kpi"><b>{counts.get('unidentified', 0)}</b>Unidentified / Keep</div>
     <div class="kpi"><b>{counts.get('duplicate_in_pictures', 0) + counts.get('duplicate_in_ccc', 0)}</b>Duplicates</div>
     <div class="kpi"><b id="approvedCount">0</b>Approved to Move</div>
   </div>
@@ -511,7 +515,7 @@ def generate_review_html(plan_payload: dict[str, Any], html_path: Path) -> None:
     <button class="tab" data-bucket="auto_existing">Auto Existing ({counts.get('auto_existing', 0)})</button>
     <button class="tab" data-bucket="propose_new_folder">New Folders ({counts.get('propose_new_folder', 0)})</button>
     <button class="tab" data-bucket="review_needed">Review Needed ({counts.get('review_needed', 0)})</button>
-    <button class="tab" data-bucket="non_female_or_unidentified">Keep / Non-Female ({counts.get('non_female_or_unidentified', 0)})</button>
+    <button class="tab" data-bucket="unidentified">Keep / Unidentified ({counts.get('unidentified', 0)})</button>
     <button class="tab" data-bucket="duplicates">Duplicates ({counts.get('duplicate_in_pictures', 0) + counts.get('duplicate_in_ccc', 0)})</button>
     <input type="search" id="searchBox" placeholder="Filter by filename, character, folder..." />
     <button class="btn" id="selectAllBtn">Select All in Tab</button>
@@ -582,7 +586,7 @@ function render() {{
       <div class="body">
         <div class="fname">${{esc(it.rel_path)}} <span class="meta">(${{sizeKB}} KB)</span></div>
         <div class="row"><b>Reason:</b> ${{esc(it.reason)}}</div>
-        <div class="row"><b>WD14 (girl=${{Number(it.female_score).toFixed(2)}}):</b> ${{esc(wdText)}}</div>
+        <div class="row"><b>WD14 (score=${{Number(it.subject_score || 0).toFixed(2)}}):</b> ${{esc(wdText)}}</div>
         <div class="row"><b>SigLIP2:</b> ${{esc(sigText)}}</div>
         ${{it.filename_hint ? `<div class="row"><b>Filename Hint:</b> ${{esc(it.filename_hint)}}</div>` : ''}}
         <div class="target-row">

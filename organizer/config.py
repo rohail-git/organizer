@@ -6,8 +6,16 @@ import os
 from pathlib import Path
 from typing import Any, Callable
 
-PICTURES_DIR = Path(os.environ.get("ORGANIZER_PICTURES_DIR", r"C:\Backups\Pictures"))
-CCC_DIR = Path(os.environ.get("ORGANIZER_CCC_DIR", r"C:\Backups\Downloads\CCC"))
+PICTURES_DIR = Path(
+    os.environ.get("ORGANIZER_LIBRARY_DIR")
+    or os.environ.get("ORGANIZER_PICTURES_DIR")
+    or (Path.home() / "Pictures")
+)
+CCC_DIR = Path(
+    os.environ.get("ORGANIZER_SOURCE_DIR")
+    or os.environ.get("ORGANIZER_CCC_DIR")
+    or (Path.home() / "Downloads")
+)
 WORK_DIR = Path(__file__).resolve().parent.parent
 CACHE_DIR = WORK_DIR / "cache"
 OUTPUT_DIR = WORK_DIR / "output"
@@ -24,7 +32,7 @@ MEDIA_EXTS = IMAGE_EXTS | VIDEO_EXTS
 MAX_REF_PER_FOLDER = 8
 WD14_AUTO_THRESHOLD = 0.65
 WD14_REVIEW_THRESHOLD = 0.30
-WD14_FEMALE_THRESHOLD = 0.35
+WD14_SUBJECT_THRESHOLD = 0.35
 SIGLIP_AUTO_THRESHOLD = 0.82
 SIGLIP_AUTO_MARGIN = 0.06
 SIGLIP_REVIEW_THRESHOLD = 0.72

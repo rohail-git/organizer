@@ -1,4 +1,4 @@
-"""Taxonomy mapping between C:\\Backups\\Pictures folders, Danbooru tags, and filenames."""
+"""Taxonomy mapping between library character folders, Danbooru tags, and filenames."""
 
 from __future__ import annotations
 

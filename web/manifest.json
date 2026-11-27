@@ -1,7 +1,7 @@
 {
   "name": "Character Sort App",
   "short_name": "CharSort",
-  "description": "Local AI female-character organizer with live Move and Undo",
+  "description": "Local AI character organizer with live Move and Undo",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0d1017",

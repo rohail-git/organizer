@@ -1,1 +1,1 @@
-"""Local female-character identification and folder sorting tool."""
+"""Local character identification and folder sorting tool."""

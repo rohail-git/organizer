@@ -7,9 +7,13 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import numpy as np
+
+from organizer.cli import run_scan
 from organizer.config import WEB_DIR
 from organizer.server import AppState, create_server
 
@@ -53,7 +57,7 @@ class CompanionServerTests(unittest.TestCase):
                     "is_new_folder": False,
                     "confidence": 0.99,
                     "reason": "test",
-                    "female_score": 0.99,
+                    "subject_score": 0.99,
                     "wd14_characters": [["raven_(dc)", 0.99]],
                     "wd14_general": [],
                     "siglip_top3": [],
@@ -73,7 +77,7 @@ class CompanionServerTests(unittest.TestCase):
                     "is_new_folder": True,
                     "confidence": 0.98,
                     "reason": "test",
-                    "female_score": 0.99,
+                    "subject_score": 0.99,
                     "wd14_characters": [["kula_diamond", 0.98]],
                     "wd14_general": [],
                     "siglip_top3": [],
@@ -93,7 +97,7 @@ class CompanionServerTests(unittest.TestCase):
                     "is_new_folder": False,
                     "confidence": 0.60,
                     "reason": "test",
-                    "female_score": 0.95,
+                    "subject_score": 0.95,
                     "wd14_characters": [],
                     "wd14_general": [],
                     "siglip_top3": [],
@@ -113,7 +117,7 @@ class CompanionServerTests(unittest.TestCase):
                     "is_new_folder": True,
                     "confidence": 0.60,
                     "reason": "test",
-                    "female_score": 0.95,
+                    "subject_score": 0.95,
                     "wd14_characters": [],
                     "wd14_general": [],
                     "siglip_top3": [],
@@ -276,6 +280,83 @@ class CompanionServerTests(unittest.TestCase):
                 {"source_dir": str(self.pic_dir), "pictures_dir": str(self.pic_dir)},
             )
         self.assertEqual(ctx2.exception.code, 400)
+
+    def test_incremental_scan_skips_models_when_unchanged(self) -> None:
+        root = Path(self.tmp.name) / "inc"
+        src = root / "src"
+        lib = root / "lib"
+        out = root / "out"
+        cache = root / "cache"
+        src.mkdir(parents=True)
+        (lib / "Raven DC").mkdir(parents=True)
+        out.mkdir(parents=True)
+        cache.mkdir(parents=True)
+
+        img_src = src / "a.jpg"
+        img_src.write_bytes(b"img-a")
+        img_ref = lib / "Raven DC" / "ref.jpg"
+        img_ref.write_bytes(b"ref-1")
+
+        st_src = img_src.stat()
+        st_ref = img_ref.stat()
+        full_key = str(img_src.resolve())
+
+        # Pre-seed caches & matching plan.json
+        (cache / "ccc_wd14_results.json").write_text(
+            json.dumps({
+                full_key: {
+                    "size": st_src.st_size,
+                    "mtime_ns": st_src.st_mtime_ns,
+                    "result": {"characters": [["raven_(dc)", 0.99]], "general": [], "subject_score": 0.99, "male_score": 0.0, "no_humans_score": 0.0},
+                }
+            }),
+            encoding="utf-8",
+        )
+        np.savez_compressed(cache / "ccc_siglip2_embeddings.npz", embeddings=np.ones((1, 4), dtype=np.float32))
+        (cache / "ccc_siglip2_meta.json").write_text(
+            json.dumps({"records": [{"rel_path": full_key, "size": st_src.st_size, "mtime_ns": st_src.st_mtime_ns}]}),
+            encoding="utf-8",
+        )
+        np.savez_compressed(cache / "pictures_siglip2_index.npz", embeddings=np.ones((1, 4), dtype=np.float32))
+        (cache / "pictures_siglip2_meta.json").write_text(
+            json.dumps({"records": [{"rel_path": "Raven DC\\ref.jpg", "folder": "Raven DC", "size": st_ref.st_size, "mtime_ns": st_ref.st_mtime_ns}]}),
+            encoding="utf-8",
+        )
+        (out / "plan.json").write_text(
+            json.dumps({
+                "generated_at": "2026-11-27T00:00:00",
+                "metadata": {"ccc_dir": str(src), "pictures_dir": str(lib)},
+                "summary": {"total_files": 2, "counts": {"auto_existing": 2}, "proposed_new_folders": []},
+                "existing_folders": ["Raven DC"],
+                "items": [
+                    {"rel_path": "a.jpg", "file_size": st_src.st_size, "bucket": "auto_existing", "target_folder": "Raven DC"},
+                    {"rel_path": "deleted.jpg", "file_size": 10, "bucket": "auto_existing", "target_folder": "Raven DC"},
+                ],
+            }),
+            encoding="utf-8",
+        )
+
+        progress_msgs: list[str] = []
+        with (
+            patch("organizer.cli.CACHE_DIR", cache),
+            patch("organizer.cli.load_wd14_cache", side_effect=lambda: json.loads((cache / "ccc_wd14_results.json").read_text(encoding="utf-8"))),
+            patch("organizer.cli.load_ccc_siglip_cache", side_effect=lambda: {full_key: (st_src.st_size, st_src.st_mtime_ns, np.ones(4, dtype=np.float32))}),
+            patch("organizer.cli.WD14Tagger", side_effect=AssertionError("WD14 should not load")),
+            patch("organizer.cli.SigLIP2Embedder", side_effect=AssertionError("SigLIP2 should not load")),
+        ):
+            run_scan(
+                pictures_dir=lib,
+                ccc_dir=src,
+                max_ref_per_folder=8,
+                limit=None,
+                progress_cb=lambda info: progress_msgs.append(info["message"]),
+                output_dir=out,
+                force_full=False,
+            )
+
+        updated = json.loads((out / "plan.json").read_text(encoding="utf-8"))
+        self.assertEqual([it["rel_path"] for it in updated["items"]], ["a.jpg"])
+        self.assertTrue(any("skipped AI models" in m for m in progress_msgs))
 
 
 if __name__ == "__main__":

@@ -14,8 +14,8 @@ from PIL import Image
 from .config import CACHE_DIR, WD14_REPO, create_ort_session
 from .media import rgba_to_white_rgb
 
-FEMALE_COUNT_TAGS = {"1girl", "2girls", "3girls", "4girls", "5girls", "6+girls", "multiple_girls"}
-MULTI_GIRL_TAGS = {"2girls", "3girls", "4girls", "5girls", "6+girls", "multiple_girls"}
+SUBJECT_COUNT_TAGS = {"1girl", "2girls", "3girls", "4girls", "5girls", "6+girls", "multiple_girls"}
+MULTI_SUBJECT_TAGS = {"2girls", "3girls", "4girls", "5girls", "6+girls", "multiple_girls"}
 MALE_COUNT_TAGS = {"1boy", "2boys", "3boys", "4boys", "5boys", "6+boys", "multiple_boys"}
 
 
@@ -79,9 +79,9 @@ class WD14Tagger:
             return {
                 "characters": [],
                 "general": [],
-                "female_score": 0.0,
-                "single_girl_score": 0.0,
-                "multi_girl_score": 0.0,
+                "subject_score": 0.0,
+                "single_subject_score": 0.0,
+                "multi_subject_score": 0.0,
                 "male_score": 0.0,
                 "no_humans_score": 0.0,
             }
@@ -115,9 +115,9 @@ class WD14Tagger:
         return {
             "characters": top_chars,
             "general": top_gen,
-            "female_score": max_tag_score(FEMALE_COUNT_TAGS),
-            "single_girl_score": max_tag_score({"1girl"}),
-            "multi_girl_score": max_tag_score(MULTI_GIRL_TAGS),
+            "subject_score": max_tag_score(SUBJECT_COUNT_TAGS),
+            "single_subject_score": max_tag_score({"1girl"}),
+            "multi_subject_score": max_tag_score(MULTI_SUBJECT_TAGS),
             "male_score": max_tag_score(MALE_COUNT_TAGS),
             "no_humans_score": max_tag_score({"no_humans"}),
         }

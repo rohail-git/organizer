@@ -75,7 +75,7 @@
           is_new_folder: false,
           confidence: 0.99,
           reason: "WD14 'raven_(dc)' (1.00) -> existing 'Raven DC'",
-          female_score: 0.99,
+          subject_score: 0.99,
           wd14_characters: [["raven_(dc)", 1.0]],
           siglip_top3: [
             { folder: "Raven DC", score: 0.89 },
@@ -93,7 +93,7 @@
           is_new_folder: true,
           confidence: 0.99,
           reason: "WD14 'kula_diamond' (0.99) -> new folder 'Kula Diamond'",
-          female_score: 0.99,
+          subject_score: 0.99,
           wd14_characters: [["kula_diamond", 0.99]],
           siglip_top3: [{ folder: "Mai Fatal Fury", score: 0.74 }],
           filename_hint: null,
@@ -108,7 +108,7 @@
           is_new_folder: false,
           confidence: 0.78,
           reason: "Moderate WD14 'frieren' (0.78)",
-          female_score: 0.96,
+          subject_score: 0.96,
           wd14_characters: [["frieren", 0.78]],
           siglip_top3: [{ folder: "Frieren", score: 0.84 }],
           filename_hint: null,
@@ -174,7 +174,7 @@
       auto_existing: 0,
       propose_new_folder: 0,
       review_needed: 0,
-      non_female_or_unidentified: 0,
+      unidentified: 0,
       duplicate_in_pictures: 0,
       duplicate_in_ccc: 0,
     };
@@ -207,7 +207,7 @@
     el("kpiAuto").textContent = c.auto_existing || 0;
     el("kpiNew").textContent = c.propose_new_folder || 0;
     el("kpiReview").textContent = c.review_needed || 0;
-    el("kpiKeep").textContent = c.non_female_or_unidentified || 0;
+    el("kpiKeep").textContent = c.unidentified || 0;
     el("kpiDup").textContent = dups;
 
     const map = {
@@ -215,7 +215,7 @@
       auto_existing: c.auto_existing || 0,
       propose_new_folder: c.propose_new_folder || 0,
       review_needed: c.review_needed || 0,
-      non_female_or_unidentified: c.non_female_or_unidentified || 0,
+      unidentified: c.unidentified || 0,
       duplicates: dups,
     };
     document.querySelectorAll("[data-count]").forEach((node) => {
@@ -478,6 +478,7 @@
   async function handleStartScan() {
     const source_dir = el("scanSourceInput").value.trim();
     const pictures_dir = el("scanPicturesInput").value.trim();
+    const force_full = Boolean(el("forceFullScanChk")?.checked);
     if (!source_dir || !pictures_dir) {
       showToast("Both source folder and destination library are required.", {
         error: true,
@@ -490,7 +491,7 @@
       const res = await fetch(`${apiBase}/api/scan`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ source_dir, pictures_dir }),
+        body: JSON.stringify({ source_dir, pictures_dir, force_full }),
       });
       const data = await res.json();
       if (!res.ok || !data.ok) {
@@ -743,7 +744,7 @@
         <div class="body">
           <div class="fname">${esc(item.rel_path)} <span class="muted">(${sizeKB} KB)</span></div>
           <div class="row"><b>Reason:</b> ${esc(item.reason)}</div>
-          <div class="row"><b>WD14 (girl=${Number(item.female_score || 0).toFixed(2)}):</b> ${esc(wdText)}</div>
+          <div class="row"><b>WD14:</b> ${esc(wdText)}</div>
           <div class="row"><b>SigLIP2:</b> ${esc(sigText)}</div>
           <div class="chips"></div>
           <div class="move-bar">
@@ -809,9 +810,8 @@
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       plan = data;
-      const meta = plan.metadata || {};
-      const srcLabel = plan.ccc_dir || meta.ccc_dir || "";
-      const libLabel = plan.pictures_dir || meta.pictures_dir || "";
+      const srcLabel = plan.source_name || "Source";
+      const libLabel = plan.library_name || "Library";
       el("subtitleMeta").textContent =
         `Source: ${srcLabel} → Library: ${libLabel} (${(plan.existing_folders || []).length} folders)`;
       setStatus("online", `Connected (${apiBase || window.location.origin})`);

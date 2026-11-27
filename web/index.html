@@ -44,7 +44,7 @@
       <div class="kpi"><b id="kpiAuto">0</b>Auto Existing</div>
       <div class="kpi"><b id="kpiNew">0</b>New Folders</div>
       <div class="kpi"><b id="kpiReview">0</b>Review Needed</div>
-      <div class="kpi"><b id="kpiKeep">0</b>Non-Female / Keep</div>
+      <div class="kpi"><b id="kpiKeep">0</b>Unidentified / Keep</div>
       <div class="kpi"><b id="kpiDup">0</b>Duplicates</div>
     </div>
 
@@ -54,7 +54,7 @@
         <button class="tab" data-bucket="auto_existing" type="button">Auto Existing (<span data-count="auto_existing">0</span>)</button>
         <button class="tab" data-bucket="propose_new_folder" type="button">New Folders (<span data-count="propose_new_folder">0</span>)</button>
         <button class="tab" data-bucket="review_needed" type="button">Review Needed (<span data-count="review_needed">0</span>)</button>
-        <button class="tab" data-bucket="non_female_or_unidentified" type="button">Keep / Non-Female (<span data-count="non_female_or_unidentified">0</span>)</button>
+        <button class="tab" data-bucket="unidentified" type="button">Keep / Unidentified (<span data-count="unidentified">0</span>)</button>
         <button class="tab" data-bucket="duplicates" type="button">Duplicates (<span data-count="duplicates">0</span>)</button>
       </div>
       <input
@@ -101,14 +101,14 @@
     <div class="modal-backdrop" id="scanBackdrop"></div>
     <div class="modal-dialog scan-dialog">
       <div class="modal-head">
-        <span class="modal-title">Scan a Folder for Female Characters</span>
+        <span class="modal-title">Scan a Folder for Characters</span>
         <button class="btn" id="scanCloseBtn" type="button">Close (Esc)</button>
       </div>
       <div class="scan-body">
         <div class="field-group">
           <label for="scanSourceInput">Source Folder to Scan (unsorted images/videos)</label>
           <div class="path-row">
-            <input type="text" id="scanSourceInput" class="path-input" placeholder="e.g. C:\Backups\Downloads\CCC" />
+            <input type="text" id="scanSourceInput" class="path-input" placeholder="Select or enter source folder..." />
             <button class="btn" id="browseSourceBtn" type="button">Browse</button>
           </div>
         </div>
@@ -116,10 +116,15 @@
         <div class="field-group">
           <label for="scanPicturesInput">Destination Character Library (target folders)</label>
           <div class="path-row">
-            <input type="text" id="scanPicturesInput" class="path-input" placeholder="e.g. C:\Backups\Pictures" />
+            <input type="text" id="scanPicturesInput" class="path-input" placeholder="Select or enter library folder..." />
             <button class="btn" id="browsePicturesBtn" type="button">Browse</button>
           </div>
         </div>
+
+        <label class="chk-row">
+          <input type="checkbox" id="forceFullScanChk" />
+          <span>Force full rescan (re-run AI on all files instead of only new/changed files)</span>
+        </label>
 
         <div class="browser-panel hidden" id="folderBrowser">
           <div class="browser-head">

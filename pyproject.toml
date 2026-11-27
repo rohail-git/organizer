@@ -1,7 +1,7 @@
 [project]
 name = "organizer"
 version = "0.1.0"
-description = "Local female-character identification and sorting pipeline using WD14 + SigLIP2"
+description = "Local character identification and sorting pipeline using WD14 + SigLIP2"
 requires-python = ">=3.11,<3.13"
 dependencies = [
     "onnxruntime-directml>=1.19.0",
