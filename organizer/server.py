@@ -40,6 +40,7 @@ _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
 class AppState:
     ccc_dir: Path = CCC_DIR
     pictures_dir: Path = PICTURES_DIR
+    secondary_dir: Path | None = None
     output_dir: Path = OUTPUT_DIR
     thumbs_dir: Path = THUMBS_DIR
     web_dir: Path = WEB_DIR
@@ -60,6 +61,7 @@ class AppState:
                 "error": None,
                 "source_dir": str(self.ccc_dir),
                 "pictures_dir": str(self.pictures_dir),
+                "secondary_dir": str(self.secondary_dir) if self.secondary_dir else "",
                 "finished_at": None,
             }
 
@@ -245,16 +247,35 @@ def _build_live_plan(state: AppState) -> dict[str, Any]:
         live_items.append(it)
 
     undo_stack = _read_json(state.undo_path, [])
+    secondary_folders = (
+        _live_folders(state.secondary_dir)
+        if state.secondary_dir and state.secondary_dir.is_dir()
+        else []
+    )
     plan["existing_folders"] = existing
+    plan["secondary_folders"] = secondary_folders
     plan["recent_elsewhere"] = _load_recent_elsewhere(state)
     plan["items"] = live_items
     plan["summary"] = _recompute_summary(live_items, existing)
     plan["undo_count"] = len(undo_stack)
     plan["source_name"] = state.ccc_dir.name or str(state.ccc_dir)
     plan["library_name"] = state.pictures_dir.name or str(state.pictures_dir)
+    plan["secondary_name"] = state.secondary_dir.name if state.secondary_dir else ""
     plan["ccc_dir"] = str(state.ccc_dir)
     plan["pictures_dir"] = str(state.pictures_dir)
+    plan["secondary_dir"] = str(state.secondary_dir) if state.secondary_dir else ""
     return plan
+
+
+def _save_server_state(state: AppState) -> None:
+    _atomic_write_json(
+        state.server_state_path,
+        {
+            "ccc_dir": str(state.ccc_dir),
+            "pictures_dir": str(state.pictures_dir),
+            "secondary_dir": str(state.secondary_dir) if state.secondary_dir else "",
+        },
+    )
 
 
 def _load_recent_elsewhere(state: AppState) -> list[dict[str, str]]:
@@ -285,6 +306,7 @@ def _execute_single_move(
     rel_path: str,
     target_folder: str = "",
     dest_dir_raw: str = "",
+    target_root: str = "primary",
 ) -> dict[str, Any]:
     src = _safe_child_path(state.ccc_dir, rel_path)
     if src is None or not src.is_file():
@@ -299,6 +321,11 @@ def _execute_single_move(
             raise ValueError(f"Parent folder does not exist: {dest_path.parent}")
         dest_dir = dest_path
         folder_name = dest_path.name or str(dest_path)
+    elif target_root == "secondary":
+        if state.secondary_dir is None or not state.secondary_dir.is_dir():
+            raise ValueError("Secondary library folder is not configured.")
+        folder_name = _safe_folder_name(target_folder)
+        dest_dir = state.secondary_dir / folder_name
     else:
         folder_name = _safe_folder_name(target_folder)
         dest_dir = state.pictures_dir / folder_name
@@ -336,6 +363,7 @@ def _execute_single_move(
         "src": str(src),
         "dest": str(final_dest),
         "dest_dir": str(dest_dir),
+        "target_root": "elsewhere" if is_elsewhere else target_root,
         "target_folder": folder_name,
         "created_folder": created_folder,
         "item_snapshot": item_snapshot,
@@ -344,6 +372,9 @@ def _execute_single_move(
     plan["items"] = [it for it in items if it.get("rel_path") != rel_path]
     if is_elsewhere:
         _record_recent_elsewhere(state, dest_dir)
+    elif target_root == "secondary":
+        if folder_name not in plan.get("secondary_folders", []):
+            plan.setdefault("secondary_folders", []).append(folder_name)
     elif folder_name not in plan.get("existing_folders", []):
         plan.setdefault("existing_folders", []).append(folder_name)
 
@@ -353,6 +384,7 @@ def _execute_single_move(
         "skipped_identical": False,
         "status": status,
         "rel_path": rel_path,
+        "target_root": "elsewhere" if is_elsewhere else target_root,
         "target_folder": folder_name,
         "dest": str(final_dest),
         "dest_dir": str(dest_dir),
@@ -364,6 +396,7 @@ def _start_background_scan(
     state: AppState,
     source_dir: Path,
     pictures_dir: Path,
+    secondary_dir: Path | None = None,
     force_full: bool = False,
 ) -> dict[str, Any]:
     with state.scan_lock:
@@ -373,10 +406,9 @@ def _start_background_scan(
         prev_source = state.ccc_dir.resolve()
         state.ccc_dir = source_dir
         state.pictures_dir = pictures_dir
-        _atomic_write_json(
-            state.server_state_path,
-            {"ccc_dir": str(source_dir), "pictures_dir": str(pictures_dir)},
-        )
+        if secondary_dir is not None:
+            state.secondary_dir = secondary_dir
+        _save_server_state(state)
         if source_dir != prev_source and state.dismissed_path.exists():
             try:
                 state.dismissed_path.unlink()
@@ -579,8 +611,10 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                             "ok": True,
                             "source_name": state.ccc_dir.name or str(state.ccc_dir),
                             "library_name": state.pictures_dir.name or str(state.pictures_dir),
+                            "secondary_name": state.secondary_dir.name if state.secondary_dir else "",
                             "ccc_dir": str(state.ccc_dir),
                             "pictures_dir": str(state.pictures_dir),
+                            "secondary_dir": str(state.secondary_dir) if state.secondary_dir else "",
                             "remaining_count": plan["summary"]["total_files"],
                             "undo_count": plan["undo_count"],
                             "host": state.host,
@@ -609,6 +643,10 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                 rel_path = str(body.get("rel_path", "")).strip()
                 target_folder = str(body.get("target_folder", "")).strip()
                 dest_dir_raw = str(body.get("dest_dir", "")).strip()
+                target_root = str(body.get("target_root", "primary")).strip() or "primary"
+                if target_root not in {"primary", "secondary"}:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid target_root"})
+                    return
                 if not rel_path or (not target_folder and not dest_dir_raw):
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,
@@ -620,16 +658,29 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                         plan = _build_live_plan(state)
                         undo_stack = _read_json(state.undo_path, [])
                         res = _execute_single_move(
-                            state, plan, undo_stack, rel_path, target_folder=target_folder, dest_dir_raw=dest_dir_raw
+                            state,
+                            plan,
+                            undo_stack,
+                            rel_path,
+                            target_folder=target_folder,
+                            dest_dir_raw=dest_dir_raw,
+                            target_root=target_root,
                         )
                         existing = _live_folders(state.pictures_dir)
+                        sec_folders = (
+                            _live_folders(state.secondary_dir)
+                            if state.secondary_dir and state.secondary_dir.is_dir()
+                            else []
+                        )
                         plan["existing_folders"] = existing
+                        plan["secondary_folders"] = sec_folders
                         plan["summary"] = _recompute_summary(plan["items"], existing)
                         _atomic_write_json(state.undo_path, undo_stack)
                         _atomic_write_json(state.plan_path, plan)
                         res["undo_count"] = len(undo_stack)
                         res["summary"] = plan["summary"]
                         res["existing_folders"] = existing
+                        res["secondary_folders"] = sec_folders
                         res["recent_elsewhere"] = _load_recent_elsewhere(state)
                         self._send_json(HTTPStatus.OK, res)
                     except FileNotFoundError as exc:
@@ -654,11 +705,15 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                     for entry in moves:
                         rp = str(entry.get("rel_path", "")).strip()
                         tf = str(entry.get("target_folder", "")).strip()
-                        if not rp or not tf:
-                            errors.append({"rel_path": rp, "error": "missing rel_path or target_folder"})
+                        dd = str(entry.get("dest_dir", "")).strip()
+                        tr = str(entry.get("target_root", "primary")).strip() or "primary"
+                        if not rp or (not tf and not dd):
+                            errors.append({"rel_path": rp, "error": "missing rel_path or destination"})
                             continue
                         try:
-                            r = _execute_single_move(state, plan, undo_stack, rp, tf)
+                            r = _execute_single_move(
+                                state, plan, undo_stack, rp, target_folder=tf, dest_dir_raw=dd, target_root=tr
+                            )
                             if r.get("skipped_identical"):
                                 skipped.append(r)
                             else:
@@ -666,7 +721,13 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                         except Exception as exc:
                             errors.append({"rel_path": rp, "error": str(exc)})
                     existing = _live_folders(state.pictures_dir)
+                    sec_folders = (
+                        _live_folders(state.secondary_dir)
+                        if state.secondary_dir and state.secondary_dir.is_dir()
+                        else []
+                    )
                     plan["existing_folders"] = existing
+                    plan["secondary_folders"] = sec_folders
                     plan["summary"] = _recompute_summary(plan["items"], existing)
                     _atomic_write_json(state.undo_path, undo_stack)
                     _atomic_write_json(state.plan_path, plan)
@@ -680,8 +741,44 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                             "undo_count": len(undo_stack),
                             "summary": plan["summary"],
                             "existing_folders": existing,
+                            "secondary_folders": sec_folders,
+                            "recent_elsewhere": _load_recent_elsewhere(state),
                         },
                     )
+                return
+
+            if path == "/api/config":
+                with state.lock:
+                    raw_src = str(body.get("source_dir", state.ccc_dir)).strip()
+                    raw_pic = str(body.get("pictures_dir", state.pictures_dir)).strip()
+                    has_sec = "secondary_dir" in body
+                    raw_sec = str(body.get("secondary_dir", "")).strip() if has_sec else (str(state.secondary_dir) if state.secondary_dir else "")
+
+                    src_dir = Path(raw_src)
+                    pic_dir = Path(raw_pic)
+                    if not src_dir.is_dir():
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Source folder does not exist: {src_dir}"})
+                        return
+                    if not pic_dir.is_dir():
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Primary library does not exist: {pic_dir}"})
+                        return
+                    sec_res: Path | None = None
+                    if raw_sec:
+                        sec_dir = Path(raw_sec)
+                        if not sec_dir.is_dir():
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Secondary library does not exist: {sec_dir}"})
+                            return
+                        sec_res = sec_dir.resolve()
+                        if sec_res == src_dir.resolve():
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Secondary library cannot equal source folder."})
+                            return
+
+                    state.ccc_dir = src_dir.resolve()
+                    state.pictures_dir = pic_dir.resolve()
+                    state.secondary_dir = sec_res
+                    _save_server_state(state)
+                    plan = _build_live_plan(state)
+                    self._send_json(HTTPStatus.OK, {"ok": True, **plan})
                 return
 
             if path == "/api/undo":
@@ -720,7 +817,13 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                     if snap and not any(it.get("rel_path") == snap.get("rel_path") for it in plan["items"]):
                         plan["items"].insert(0, snap)
                     existing = _live_folders(state.pictures_dir)
+                    sec_folders = (
+                        _live_folders(state.secondary_dir)
+                        if state.secondary_dir and state.secondary_dir.is_dir()
+                        else []
+                    )
                     plan["existing_folders"] = existing
+                    plan["secondary_folders"] = sec_folders
                     plan["summary"] = _recompute_summary(plan["items"], existing)
                     _atomic_write_json(state.undo_path, undo_stack)
                     _atomic_write_json(state.plan_path, plan)
@@ -733,6 +836,7 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                             "undo_count": len(undo_stack),
                             "summary": plan["summary"],
                             "existing_folders": existing,
+                            "secondary_folders": sec_folders,
                         },
                     )
                 return
@@ -762,6 +866,8 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
             if path in {"/api/scan", "/api/rescan"}:
                 raw_src = str(body.get("source_dir", "")).strip()
                 raw_pic = str(body.get("pictures_dir", "")).strip()
+                has_sec = "secondary_dir" in body
+                raw_sec = str(body.get("secondary_dir", "")).strip()
                 src_dir = Path(raw_src) if raw_src else state.ccc_dir
                 pic_dir = Path(raw_pic) if raw_pic else state.pictures_dir
 
@@ -771,6 +877,16 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                 if not pic_dir.is_dir():
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Library folder does not exist: {pic_dir}"})
                     return
+                sec_res: Path | None = None
+                if has_sec:
+                    if raw_sec:
+                        sec_dir = Path(raw_sec)
+                        if not sec_dir.is_dir():
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Secondary library does not exist: {sec_dir}"})
+                            return
+                        sec_res = sec_dir.resolve()
+                    else:
+                        state.secondary_dir = None
 
                 src_res = src_dir.resolve()
                 pic_res = pic_dir.resolve()
@@ -783,7 +899,9 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
 
                 try:
                     force_full = bool(body.get("force_full", False))
-                    snapshot = _start_background_scan(state, src_res, pic_res, force_full=force_full)
+                    snapshot = _start_background_scan(
+                        state, src_res, pic_res, secondary_dir=sec_res, force_full=force_full
+                    )
                     self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "started": True, "scan_state": snapshot})
                 except RuntimeError as exc:
                     self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
@@ -821,10 +939,16 @@ def run_server(
         ccc_dir = Path(saved["ccc_dir"])
     if pictures_dir == PICTURES_DIR and saved.get("pictures_dir") and Path(saved["pictures_dir"]).is_dir():
         pictures_dir = Path(saved["pictures_dir"])
+    secondary_dir = (
+        Path(saved["secondary_dir"])
+        if saved.get("secondary_dir") and Path(saved["secondary_dir"]).is_dir()
+        else None
+    )
 
     state = AppState(
         ccc_dir=ccc_dir,
         pictures_dir=pictures_dir,
+        secondary_dir=secondary_dir,
         output_dir=OUTPUT_DIR,
         thumbs_dir=THUMBS_DIR,
         web_dir=WEB_DIR,

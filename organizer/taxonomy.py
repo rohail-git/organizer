@@ -29,7 +29,7 @@ IGNORED_QUALIFIERS = {
     "outfit",
     "costume",
     "fanart",
-    "nsfw",
+    "variant",
 }
 
 FRANCHISE_ALIASES: dict[str, str] = {

@@ -16,12 +16,16 @@ A 100% local, privacy-first AI media organizer that identifies characters in uns
   - **Filename & Franchise Hints:** Parses descriptive titles/tags while avoiding false collapses across multi-character franchises.
   - **Exact SHA-256 Deduplication:** Detects files already present in your destination library as well as internal duplicates.
   - **Video & GIF Support:** Samples frames via PyAV (`av`) without requiring a separate system `ffmpeg` install.
-- **Interactive Web App (`web/` + `organizer serve`):**
-  - **Albums / Collections & Sorting:** Groups matching suggestions into character albums (ordered by most-suggested first) with 2×2 cover collages—click any album to manually inspect, retarget, and move items one-by-one or in one batch, or switch to **Grid** view and sort by Most Suggested, Confidence, Folder (A–Z), or Filename (A–Z).
-  - **Scan Any Folder (`Scan Folder...`):** Built-in directory browser lets you pick any source folder and destination character library, then start a dry-run AI scan with live progress updates.
-  - **Suggestion Chips + Custom Folder Autocomplete:** Pre-fills the best suggested folder, lets you click alternate candidates, or type any existing/new folder name.
-  - **Live Move, Move Elsewhere & Undo:** Click **Move** (or press `Enter`) to move a file into your library, or click **Other...** on irrelevant items to browse and move them into any other folder on your PC (with recent destination shortcuts). Every move removes the card immediately and supports one-click **Undo**.
-  - **Batch Move, Skip & Lightbox Preview:** Click any thumbnail to inspect full-resolution images or play `.mp4`/`.webm` videos inline.
+- **Interactive 3-Column Late-Night Dark Mode Organizer (`web/` + `organizer serve`):**
+  - **3-Column Organizer Cockpit (`Organizer` view, default):**
+    - **Top Strip (`1. FOLDERS`):** Compact source/primary/secondary folder pills, **`Folders & Scan...`**, **`Pick Files to Move...`** (batch-select specific unsorted files to move into any Primary/Secondary/New subfolder), **`Undo`**, view toggle (**`Organizer`** | **`Albums`** | **`Grid`**), companion URL/reconnect controls, and live status feedback.
+    - **Left Pane (`2. RANKED COLLECTIONS`):** Groups matches into ranked collections with `Rank by` modes (**Relevance + Amount**, **Amount (Count)**, **Existing / Popular**), bucket filter chips, live search, and a scrollable collection listbox.
+    - **Center Pane (`PREVIEW`):** High-contrast `#0D1016` stage for crisp image inspection and inline `<video controls>` playback (click to expand lightbox), paired with a scrollable bottom thumbnail filmstrip.
+    - **Right Pane (`3. ORGANIZE`):** Shows active item details, AI reason + WD14/SigLIP2 signals, suggestion chips, **`Approve & Move (Enter)`**, **Destination Library** toggle (**Primary** / **Secondary**), **`Flat Subfolder (Pick or Type)`** autocomplete with `NEW` badge, **`Create / Move Here`**, **`Move All in Collection`**, **`Move Elsewhere...`**, and **`Skip Image`**.
+    - **Keyboard Shortcuts:** `Enter` moves the active item, `←` / `→` steps through the collection filmstrip, and `Ctrl+Z` undoes the last move.
+  - **Albums & Grid Views:** Switch anytime to inspect 2×2 cover-collage albums or the flat card grid (sorted by Most Suggested, Confidence, Folder A–Z, or Filename A–Z).
+  - **Dual Library Roots & `Folders & Scan...`:** Built-in directory browser lets you choose your Source folder, Primary Library, and an optional Secondary Library (`POST /api/config`), then save immediately or launch an incremental/full AI scan.
+  - **Move Elsewhere & Undo:** Click **Move Elsewhere...** on off-topic items to browse and move them into any other folder on your PC (with recent destination shortcuts). Every move removes the item immediately and supports multi-step **Undo**.
   - **Vercel + Local Companion Architecture:** Open the app directly at `http://127.0.0.1:8765` or from the hosted **Vercel** frontend, which talks directly to your local companion server (`http://127.0.0.1:8765`) with CORS & Private Network Access headers. No personal images, thumbnails, or folder names are ever uploaded to the cloud.
 
 ---

@@ -3,24 +3,41 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="theme-color" content="#0d1017" />
-  <title>Character Sort App — Local AI Media Organizer</title>
+  <meta name="theme-color" content="#11141B" />
+  <title>Character Sort App — Night Mode</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="title-row">
-      <div class="brand">
-        <h1>Character Sort App</h1>
-        <div class="meta" id="subtitleMeta">Connecting to local companion...</div>
+  <header class="panel top-panel">
+    <div class="panel-head-row">
+      <span class="panel-title">1. FOLDERS</span>
+      <span class="status-teal" id="statusTeal">Connecting...</span>
+    </div>
+
+    <div class="top-bar-main">
+      <div class="folder-pills" id="folderPills">
+        <span class="folder-pill">Source: <b id="pillSource">—</b></span>
+        <span class="folder-pill">Primary: <b id="pillPrimary">—</b></span>
+        <span class="folder-pill hidden" id="pillSecondaryWrap">Secondary: <b id="pillSecondary">—</b></span>
+      </div>
+
+      <div class="top-actions">
+        <button class="btn primary" id="scanBtn" type="button">Folders &amp; Scan...</button>
+        <button class="btn" id="chunkMoveBtn" type="button">Pick Files to Move...</button>
+        <button class="btn" id="undoBtn" type="button" disabled>Undo (0)</button>
+        <div class="segmented" role="group" aria-label="View mode">
+          <button class="seg-btn active" id="viewOrganizerBtn" type="button">Organizer</button>
+          <button class="seg-btn" id="viewAlbumsBtn" type="button">Albums</button>
+          <button class="seg-btn" id="viewGridBtn" type="button">Grid</button>
+        </div>
       </div>
 
       <div class="connection-bar">
         <span class="status-pill offline" id="statusPill">
           <span class="dot"></span>
-          <span id="statusText">Checking companion...</span>
+          <span id="statusText">Checking...</span>
         </span>
         <input
           type="url"
@@ -30,49 +47,6 @@
           aria-label="Local companion URL"
         />
         <button class="btn" id="reconnectBtn" type="button">Reconnect</button>
-      </div>
-
-      <div class="header-actions">
-        <button class="btn" id="undoBtn" type="button" disabled>Undo Last Move (0)</button>
-        <button class="btn accent" id="scanBtn" type="button">Scan Folder...</button>
-        <button class="btn warn" id="moveVisibleBtn" type="button">Move All Visible</button>
-      </div>
-    </div>
-
-    <div class="kpis" id="kpiBar">
-      <div class="kpi"><b id="kpiTotal">0</b>Remaining</div>
-      <div class="kpi"><b id="kpiAuto">0</b>Auto Existing</div>
-      <div class="kpi"><b id="kpiNew">0</b>New Folders</div>
-      <div class="kpi"><b id="kpiReview">0</b>Review Needed</div>
-      <div class="kpi"><b id="kpiKeep">0</b>Unidentified / Keep</div>
-      <div class="kpi"><b id="kpiDup">0</b>Duplicates</div>
-    </div>
-
-    <div class="controls">
-      <div class="tabs" id="tabsBar">
-        <button class="tab active" data-bucket="all" type="button">All (<span data-count="all">0</span>)</button>
-        <button class="tab" data-bucket="auto_existing" type="button">Auto Existing (<span data-count="auto_existing">0</span>)</button>
-        <button class="tab" data-bucket="propose_new_folder" type="button">New Folders (<span data-count="propose_new_folder">0</span>)</button>
-        <button class="tab" data-bucket="review_needed" type="button">Review Needed (<span data-count="review_needed">0</span>)</button>
-        <button class="tab" data-bucket="unidentified" type="button">Keep / Unidentified (<span data-count="unidentified">0</span>)</button>
-        <button class="tab" data-bucket="duplicates" type="button">Duplicates (<span data-count="duplicates">0</span>)</button>
-      </div>
-      <div class="view-controls">
-        <div class="segmented" role="group" aria-label="View mode">
-          <button class="seg-btn active" id="viewAlbumsBtn" type="button">Albums</button>
-          <button class="seg-btn" id="viewGridBtn" type="button">Grid</button>
-        </div>
-        <select id="sortSelect" class="sort-select" aria-label="Sort order">
-          <option value="most_suggested">Sort: Most Suggested First</option>
-          <option value="confidence">Sort: Confidence</option>
-          <option value="folder_az">Sort: Folder (A–Z)</option>
-          <option value="filename_az">Sort: Filename (A–Z)</option>
-        </select>
-        <input
-          type="search"
-          id="searchBox"
-          placeholder="Filter by filename, character, suggested folder..."
-        />
       </div>
     </div>
   </header>
@@ -87,8 +61,153 @@
   </section>
 
   <datalist id="existing-folders"></datalist>
+  <datalist id="secondary-folders"></datalist>
 
-  <main>
+  <!-- Default 3-Column Late-Night Organizer Cockpit -->
+  <section class="organizer-workspace" id="organizerWorkspace">
+    <!-- Left Pane: Ranked Collections -->
+    <aside class="panel pane-collections">
+      <div class="panel-head-row">
+        <span class="panel-title">2. RANKED COLLECTIONS</span>
+        <span class="muted small" id="collectionsCountLbl">0</span>
+      </div>
+
+      <div class="rank-controls">
+        <label class="field-lbl" for="rankSelect">Rank by</label>
+        <select id="rankSelect" class="dark-select">
+          <option value="relevance_amount">Relevance + Amount</option>
+          <option value="amount">Amount (Count)</option>
+          <option value="existing_popular">Existing / Popular</option>
+        </select>
+      </div>
+
+      <div class="mini-tabs" id="orgTabsBar">
+        <button class="mini-tab active" data-bucket="all" type="button">All <span data-count="all">0</span></button>
+        <button class="mini-tab" data-bucket="auto_existing" type="button">Auto <span data-count="auto_existing">0</span></button>
+        <button class="mini-tab" data-bucket="propose_new_folder" type="button">New <span data-count="propose_new_folder">0</span></button>
+        <button class="mini-tab" data-bucket="review_needed" type="button">Review <span data-count="review_needed">0</span></button>
+        <button class="mini-tab" data-bucket="unidentified" type="button">Keep <span data-count="unidentified">0</span></button>
+        <button class="mini-tab" data-bucket="duplicates" type="button">Dups <span data-count="duplicates">0</span></button>
+      </div>
+
+      <input
+        type="search"
+        id="orgSearchBox"
+        class="dark-input"
+        placeholder="Filter collections or filenames..."
+      />
+
+      <div class="collections-list" id="collectionsList" role="listbox" aria-label="Ranked collections"></div>
+    </aside>
+
+    <!-- Center Pane: Large Preview + Filmstrip -->
+    <section class="panel pane-preview">
+      <div class="panel-head-row">
+        <span class="panel-title">PREVIEW</span>
+        <div class="preview-nav">
+          <button class="btn subtle" id="prevItemBtn" type="button" title="Previous (Left Arrow)">◀ Prev</button>
+          <span class="muted small" id="previewIndexLbl">0 / 0</span>
+          <button class="btn subtle" id="nextItemBtn" type="button" title="Next (Right Arrow)">Next ▶</button>
+        </div>
+      </div>
+
+      <div class="preview-stage" id="previewStage">
+        <div class="preview-placeholder" id="previewPlaceholder">
+          Select a collection on the left or scan a folder to begin.
+        </div>
+      </div>
+
+      <div class="filmstrip hidden" id="previewFilmstrip"></div>
+    </section>
+
+    <!-- Right Pane: Organize Controls -->
+    <aside class="panel pane-organize">
+      <div class="panel-head-row">
+        <span class="panel-title">3. ORGANIZE</span>
+        <span class="badge inline hidden" id="orgBucketBadge">review</span>
+      </div>
+
+      <div class="org-empty muted" id="orgEmptyState">
+        No image selected. Pick a collection on the left to review and move files.
+      </div>
+
+      <div class="org-content hidden" id="orgContent">
+        <div class="org-file-title" id="orgFileName">—</div>
+        <div class="org-reason" id="orgReason">—</div>
+        <div class="org-signals" id="orgSignals"></div>
+
+        <div class="chips" id="orgChips"></div>
+
+        <button class="btn primary big-cta" id="orgApproveBtn" type="button">
+          Approve &amp; Move (Enter)
+        </button>
+
+        <div class="divider"></div>
+
+        <div class="field-group">
+          <label class="field-lbl" for="orgRootSelect">DESTINATION LIBRARY</label>
+          <select id="orgRootSelect" class="dark-select">
+            <option value="primary">Primary Library</option>
+            <option value="secondary">Secondary Library</option>
+          </select>
+        </div>
+
+        <div class="field-group">
+          <div class="lbl-row">
+            <label class="field-lbl" for="orgFolderInput">FLAT SUBFOLDER (PICK OR TYPE)</label>
+            <span class="badge new inline hidden" id="orgNewBadge">NEW</span>
+          </div>
+          <input
+            type="text"
+            id="orgFolderInput"
+            class="dark-input"
+            list="existing-folders"
+            placeholder="Pick or type flat folder name..."
+          />
+        </div>
+
+        <div class="org-btn-stack">
+          <button class="btn" id="orgMoveCustomBtn" type="button">Create / Move Here</button>
+          <button class="btn warn" id="orgMoveAllBtn" type="button">Move All in Collection (0)</button>
+          <div class="org-btn-row">
+            <button class="btn subtle" id="orgElsewhereBtn" type="button">Move Elsewhere...</button>
+            <button class="btn subtle" id="orgSkipBtn" type="button">Skip Image</button>
+          </div>
+        </div>
+
+        <div class="kbd-hint">Shortcuts: <b>Enter</b> Move · <b>◀/▶</b> Navigate · <b>Ctrl+Z</b> Undo</div>
+      </div>
+    </aside>
+  </section>
+
+  <!-- Secondary Albums / Grid Views (toggled via top segmented control) -->
+  <section class="legacy-controls hidden" id="legacyControls">
+    <div class="tabs" id="tabsBar">
+      <button class="tab active" data-bucket="all" type="button">All (<span data-count="all">0</span>)</button>
+      <button class="tab" data-bucket="auto_existing" type="button">Auto Existing (<span data-count="auto_existing">0</span>)</button>
+      <button class="tab" data-bucket="propose_new_folder" type="button">New Folders (<span data-count="propose_new_folder">0</span>)</button>
+      <button class="tab" data-bucket="review_needed" type="button">Review Needed (<span data-count="review_needed">0</span>)</button>
+      <button class="tab" data-bucket="unidentified" type="button">Keep / Unidentified (<span data-count="unidentified">0</span>)</button>
+      <button class="tab" data-bucket="duplicates" type="button">Duplicates (<span data-count="duplicates">0</span>)</button>
+    </div>
+    <div class="view-controls">
+      <select id="sortSelect" class="dark-select" aria-label="Sort order">
+        <option value="most_suggested">Sort: Most Suggested First</option>
+        <option value="confidence">Sort: Confidence</option>
+        <option value="folder_az">Sort: Folder (A–Z)</option>
+        <option value="filename_az">Sort: Filename (A–Z)</option>
+      </select>
+      <input
+        type="search"
+        id="searchBox"
+        class="dark-input"
+        placeholder="Filter by filename, character, suggested folder..."
+      />
+      <button class="btn warn" id="moveVisibleBtn" type="button">Move All Visible</button>
+    </div>
+  </section>
+
+  <main id="legacyMain" class="hidden">
     <div class="album-header hidden" id="albumHeader">
       <div class="album-header-left">
         <button class="btn" id="albumBackBtn" type="button">← All Albums</button>
@@ -100,7 +219,7 @@
         <input
           type="text"
           id="albumTargetInput"
-          class="target-input"
+          class="dark-input"
           list="existing-folders"
           placeholder="Change target folder for album..."
         />
@@ -118,6 +237,7 @@
     </div>
   </main>
 
+  <!-- Fullscreen Lightbox Modal -->
   <div class="modal hidden" id="lightboxModal" role="dialog" aria-modal="true">
     <div class="modal-backdrop" id="modalBackdrop"></div>
     <div class="modal-dialog">
@@ -129,27 +249,36 @@
     </div>
   </div>
 
+  <!-- Folders & Scan Modal -->
   <div class="modal hidden" id="scanModal" role="dialog" aria-modal="true">
     <div class="modal-backdrop" id="scanBackdrop"></div>
     <div class="modal-dialog scan-dialog">
       <div class="modal-head">
-        <span class="modal-title">Scan a Folder for Characters</span>
+        <span class="modal-title">Folders &amp; Smart Incremental Scan</span>
         <button class="btn" id="scanCloseBtn" type="button">Close (Esc)</button>
       </div>
       <div class="scan-body">
         <div class="field-group">
-          <label for="scanSourceInput">Source Folder to Scan (unsorted images/videos)</label>
+          <label class="field-lbl" for="scanSourceInput">Unsorted Source Folder</label>
           <div class="path-row">
-            <input type="text" id="scanSourceInput" class="path-input" placeholder="Select or enter source folder..." />
+            <input type="text" id="scanSourceInput" class="dark-input" placeholder="Select or enter source folder..." />
             <button class="btn" id="browseSourceBtn" type="button">Browse</button>
           </div>
         </div>
 
         <div class="field-group">
-          <label for="scanPicturesInput">Destination Character Library (target folders)</label>
+          <label class="field-lbl" for="scanPicturesInput">Primary Character Library (Root A)</label>
           <div class="path-row">
-            <input type="text" id="scanPicturesInput" class="path-input" placeholder="Select or enter library folder..." />
+            <input type="text" id="scanPicturesInput" class="dark-input" placeholder="Select or enter primary library folder..." />
             <button class="btn" id="browsePicturesBtn" type="button">Browse</button>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-lbl" for="scanSecondaryInput">Secondary Library (Root B, optional)</label>
+          <div class="path-row">
+            <input type="text" id="scanSecondaryInput" class="dark-input" placeholder="Optional second destination root..." />
+            <button class="btn" id="browseSecondaryBtn" type="button">Browse</button>
           </div>
         </div>
 
@@ -163,7 +292,7 @@
             <div class="browser-nav">
               <button class="btn" id="browserDrivesBtn" type="button">Drives</button>
               <button class="btn" id="browserUpBtn" type="button">Up (..)</button>
-              <span class="browser-path" id="browserPathLabel">Drives & Shortcuts</span>
+              <span class="browser-path" id="browserPathLabel">Drives &amp; Shortcuts</span>
             </div>
             <div class="browser-actions">
               <span class="media-badge hidden" id="browserMediaBadge">0 media files</span>
@@ -184,13 +313,61 @@
         </div>
 
         <div class="scan-footer">
-          <span class="muted">Dry-run scan only — zero files are moved automatically.</span>
-          <button class="btn primary" id="startScanBtn" type="button">Start Scan</button>
+          <span class="muted">Checks what changed first; zero files moved automatically.</span>
+          <div class="footer-btns">
+            <button class="btn" id="saveFoldersBtn" type="button">Save Folders</button>
+            <button class="btn primary" id="startScanBtn" type="button">Start Scan</button>
+          </div>
         </div>
       </div>
     </div>
   </div>
 
+  <!-- Chunk File Picker Modal -->
+  <div class="modal hidden" id="chunkMoveModal" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" id="chunkBackdrop"></div>
+    <div class="modal-dialog chunk-dialog">
+      <div class="modal-head">
+        <span class="modal-title">Pick Files to Move (Batch Chunk)</span>
+        <button class="btn" id="chunkCloseBtn" type="button">Close (Esc)</button>
+      </div>
+      <div class="scan-body">
+        <div class="chunk-toolbar">
+          <input type="search" id="chunkSearchInput" class="dark-input" placeholder="Filter files..." />
+          <button class="btn" id="chunkSelectAllBtn" type="button">Select All Shown</button>
+          <button class="btn subtle" id="chunkClearBtn" type="button">Clear</button>
+        </div>
+
+        <div class="chunk-list" id="chunkFileList"></div>
+
+        <div class="chunk-dest-grid">
+          <div class="field-group">
+            <label class="field-lbl" for="chunkRootSelect">Destination Root</label>
+            <select id="chunkRootSelect" class="dark-select">
+              <option value="primary">Primary Library</option>
+              <option value="secondary">Secondary Library</option>
+              <option value="elsewhere">Elsewhere (Custom Path)</option>
+            </select>
+          </div>
+          <div class="field-group" id="chunkSubfolderGroup">
+            <label class="field-lbl" for="chunkFolderInput">Flat Subfolder</label>
+            <input type="text" id="chunkFolderInput" class="dark-input" list="existing-folders" placeholder="Pick or type flat folder..." />
+          </div>
+          <div class="field-group hidden" id="chunkElsewhereGroup">
+            <label class="field-lbl" for="chunkElsewhereInput">Custom Path</label>
+            <input type="text" id="chunkElsewhereInput" class="dark-input" placeholder="Enter destination folder path..." />
+          </div>
+        </div>
+
+        <div class="scan-footer">
+          <span class="muted" id="chunkSelectedLbl">0 files selected</span>
+          <button class="btn primary" id="chunkConfirmBtn" type="button" disabled>Move Selected (0)</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Move Elsewhere Modal -->
   <div class="modal hidden" id="elsewhereModal" role="dialog" aria-modal="true">
     <div class="modal-backdrop" id="elsewhereBackdrop"></div>
     <div class="modal-dialog scan-dialog">
@@ -202,21 +379,21 @@
         <div class="fname" id="elsewhereFileLabel"></div>
 
         <div class="field-group hidden" id="elsewhereRecentWrap">
-          <label>Recent Elsewhere Folders</label>
+          <label class="field-lbl">Recent Elsewhere Folders</label>
           <div class="chips" id="elsewhereRecentChips"></div>
         </div>
 
         <div class="field-group">
-          <label for="elsewherePathInput">Destination Folder (any folder on your PC)</label>
+          <label class="field-lbl" for="elsewherePathInput">Destination Folder (any folder on your PC)</label>
           <div class="path-row">
-            <input type="text" id="elsewherePathInput" class="path-input" placeholder="Browse or enter destination folder..." />
+            <input type="text" id="elsewherePathInput" class="dark-input" placeholder="Browse or enter destination folder..." />
             <button class="btn" id="elsewhereBrowseBtn" type="button">Browse</button>
           </div>
         </div>
 
         <div class="field-group">
-          <label for="elsewhereSubfolderInput">Optional New Subfolder Name</label>
-          <input type="text" id="elsewhereSubfolderInput" class="path-input" placeholder="Optional new subfolder inside destination..." />
+          <label class="field-lbl" for="elsewhereSubfolderInput">Optional New Subfolder Name</label>
+          <input type="text" id="elsewhereSubfolderInput" class="dark-input" placeholder="Optional new subfolder inside destination..." />
         </div>
 
         <div class="browser-panel hidden" id="elsewhereBrowser">
@@ -224,7 +401,7 @@
             <div class="browser-nav">
               <button class="btn" id="elsewhereDrivesBtn" type="button">Drives</button>
               <button class="btn" id="elsewhereUpBtn" type="button">Up (..)</button>
-              <span class="browser-path" id="elsewherePathLabel">Drives & Shortcuts</span>
+              <span class="browser-path" id="elsewherePathLabel">Drives &amp; Shortcuts</span>
             </div>
             <div class="browser-actions">
               <button class="btn primary" id="elsewhereUseBtn" type="button">Use This Folder</button>

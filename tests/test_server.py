@@ -394,6 +394,66 @@ class CompanionServerTests(unittest.TestCase):
             self._request("POST", "/api/move", {"rel_path": "batch1.jpg", "dest_dir": str(self.ccc_dir)})
         self.assertEqual(ctx.exception.code, 400)
 
+    def test_secondary_library_config_move_and_undo(self) -> None:
+        secondary_dir = Path(self.tmp.name) / "SecondaryLibrary"
+        secondary_dir.mkdir()
+        (secondary_dir / "Existing Alt").mkdir()
+
+        # Configure secondary library via /api/config
+        code, _, cfg_raw = self._request(
+            "POST",
+            "/api/config",
+            {
+                "source_dir": str(self.ccc_dir),
+                "pictures_dir": str(self.pic_dir),
+                "secondary_dir": str(secondary_dir),
+            },
+        )
+        self.assertEqual(code, 200)
+        cfg = json.loads(cfg_raw)
+        self.assertTrue(cfg["ok"])
+        self.assertEqual(Path(cfg["secondary_dir"]).resolve(), secondary_dir.resolve())
+        self.assertIn("Existing Alt", cfg["secondary_folders"])
+
+        # Move batch1.jpg into a new subfolder inside SecondaryLibrary
+        code, _, mv_raw = self._request(
+            "POST",
+            "/api/move",
+            {"rel_path": "batch1.jpg", "target_folder": "Brand New Alt", "target_root": "secondary"},
+        )
+        self.assertEqual(code, 200)
+        mv = json.loads(mv_raw)
+        self.assertTrue(mv["created_folder"])
+        self.assertEqual(mv["target_root"], "secondary")
+        self.assertTrue((secondary_dir / "Brand New Alt" / "batch1.jpg").is_file())
+        self.assertFalse((self.ccc_dir / "batch1.jpg").exists())
+        self.assertIn("Brand New Alt", mv["secondary_folders"])
+
+        # Undo restores file and cleans empty new subfolder inside SecondaryLibrary
+        code, _, undo_raw = self._request("POST", "/api/undo", {})
+        self.assertEqual(code, 200)
+        undo_data = json.loads(undo_raw)
+        self.assertTrue((self.ccc_dir / "batch1.jpg").is_file())
+        self.assertFalse((secondary_dir / "Brand New Alt").exists())
+        self.assertNotIn("Brand New Alt", undo_data["secondary_folders"])
+
+        # Batch move into secondary library
+        code, _, batch_raw = self._request(
+            "POST",
+            "/api/move-batch",
+            {
+                "moves": [
+                    {"rel_path": "batch1.jpg", "target_folder": "Existing Alt", "target_root": "secondary"},
+                    {"rel_path": "batch2.jpg", "target_folder": "Existing Alt", "target_root": "secondary"},
+                ]
+            },
+        )
+        self.assertEqual(code, 200)
+        batch_data = json.loads(batch_raw)
+        self.assertEqual(len(batch_data["moved"]), 2)
+        self.assertTrue((secondary_dir / "Existing Alt" / "batch1.jpg").is_file())
+        self.assertTrue((secondary_dir / "Existing Alt" / "batch2.jpg").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

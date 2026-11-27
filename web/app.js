@@ -17,23 +17,35 @@
     metadata: {},
     summary: { total_files: 0, counts: {}, proposed_new_folders: [] },
     existing_folders: [],
+    secondary_folders: [],
     recent_elsewhere: [],
     items: [],
     undo_count: 0,
     source_name: "",
     library_name: "",
+    secondary_name: "",
     ccc_dir: "",
     pictures_dir: "",
+    secondary_dir: "",
   };
   let demoUndoStack = [];
+
+  // Shared filter / view state
+  let viewMode = localStorage.getItem("organizer_view_mode") || "organizer";
+  let rankMode = localStorage.getItem("organizer_rank_mode") || "relevance_amount";
+  let sortMode = localStorage.getItem("organizer_sort_mode") || "most_suggested";
   let activeBucket = "all";
   let searchText = "";
   let visibleLimit = PAGE_SIZE;
-  let viewMode = localStorage.getItem("organizer_view_mode") || "albums";
-  let sortMode = localStorage.getItem("organizer_sort_mode") || "most_suggested";
+
+  // Organizer cockpit state
+  let activeCollectionKey = null;
+  let activeItemRel = null;
+
+  // Albums view state
   let openAlbumKey = null;
 
-  // Folder browser state inside Scan Modal & Elsewhere Modal
+  // Folder browser & modal state
   let browserTargetInput = null;
   let browserCurrentPath = "";
   let browserParentPath = "";
@@ -41,6 +53,7 @@
   let elsewhereParentPath = "";
   let elsewhereItem = null;
   let elsewhereCard = null;
+  let chunkSelected = new Set();
   let scanPollTimer = null;
 
   const el = (id) => document.getElementById(id);
@@ -64,7 +77,7 @@
   }
 
   function makeDemoSvg(label, bg) {
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="220"><rect width="100%" height="100%" fill="${bg}"/><text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" fill="#e2e8f0" font-family="sans-serif" font-size="18" font-weight="700">${label}</text></svg>`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="420" height="320"><rect width="100%" height="100%" fill="${bg}"/><text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" fill="#E6ECF5" font-family="Segoe UI,sans-serif" font-size="22" font-weight="700">${label}</text></svg>`;
     return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
   }
 
@@ -72,9 +85,11 @@
     const demo = {
       metadata: { wd14_provider: "Demo Mode", siglip_provider: "Demo Mode" },
       source_name: "Demo Source",
-      library_name: "Demo Library",
+      library_name: "Primary Library",
+      secondary_name: "Secondary Library",
       ccc_dir: "Demo Source Folder",
-      pictures_dir: "Demo Library",
+      pictures_dir: "Primary Library",
+      secondary_dir: "Secondary Library",
       existing_folders: [
         "Raven DC",
         "Chun-Li Street Fighter",
@@ -83,6 +98,8 @@
         "Samus Metroid",
         "Ada Resident Evil",
       ],
+      secondary_folders: ["General Illustrations", "Wallpapers"],
+      recent_elsewhere: [],
       undo_count: 0,
       items: [
         {
@@ -231,26 +248,55 @@
     };
   }
 
-  function populateDatalist() {
-    const dl = el("existing-folders");
-    dl.innerHTML = (plan.existing_folders || [])
+  function populateDatalists() {
+    el("existing-folders").innerHTML = (plan.existing_folders || [])
       .map((name) => `<option value="${esc(name)}"></option>`)
       .join("");
+    el("secondary-folders").innerHTML = (plan.secondary_folders || [])
+      .map((name) => `<option value="${esc(name)}"></option>`)
+      .join("");
+
+    const hasSecondary = Boolean(plan.secondary_dir || plan.secondary_name);
+    const secOpt = el("orgRootSelect").querySelector('option[value="secondary"]');
+    const chunkSecOpt = el("chunkRootSelect").querySelector('option[value="secondary"]');
+    if (secOpt) {
+      secOpt.disabled = !hasSecondary;
+      secOpt.textContent = hasSecondary
+        ? `Secondary (${plan.secondary_name})`
+        : "Secondary (Not Set)";
+    }
+    if (chunkSecOpt) {
+      chunkSecOpt.disabled = !hasSecondary;
+      chunkSecOpt.textContent = hasSecondary
+        ? `Secondary (${plan.secondary_name})`
+        : "Secondary (Not Set)";
+    }
+    const priOpt = el("orgRootSelect").querySelector('option[value="primary"]');
+    const chunkPriOpt = el("chunkRootSelect").querySelector('option[value="primary"]');
+    if (priOpt) priOpt.textContent = `Primary (${plan.library_name || "Library"})`;
+    if (chunkPriOpt) chunkPriOpt.textContent = `Primary (${plan.library_name || "Library"})`;
   }
 
   function updateHeaderCounts() {
     recomputeLocalSummary();
     const c = plan.summary.counts || {};
     const dups = (c.duplicate_in_pictures || 0) + (c.duplicate_in_ccc || 0);
-    el("kpiTotal").textContent = plan.summary.total_files || 0;
-    el("kpiAuto").textContent = c.auto_existing || 0;
-    el("kpiNew").textContent = c.propose_new_folder || 0;
-    el("kpiReview").textContent = c.review_needed || 0;
-    el("kpiKeep").textContent = c.unidentified || 0;
-    el("kpiDup").textContent = dups;
+    const total = plan.summary.total_files || 0;
+
+    el("pillSource").textContent = plan.source_name || "—";
+    el("pillPrimary").textContent = plan.library_name || "—";
+    const hasSec = Boolean(plan.secondary_name);
+    el("pillSecondaryWrap").classList.toggle("hidden", !hasSec);
+    if (hasSec) el("pillSecondary").textContent = plan.secondary_name;
+
+    if (!demoMode) {
+      el("statusTeal").textContent = `Ready for late-night sorting · ${total} items`;
+    } else {
+      el("statusTeal").textContent = `Demo Mode · ${total} items`;
+    }
 
     const map = {
-      all: plan.summary.total_files || 0,
+      all: total,
       auto_existing: c.auto_existing || 0,
       propose_new_folder: c.propose_new_folder || 0,
       review_needed: c.review_needed || 0,
@@ -264,7 +310,7 @@
 
     const undoCount = demoMode ? demoUndoStack.length : plan.undo_count || 0;
     const undoBtn = el("undoBtn");
-    undoBtn.textContent = `Undo Last Move (${undoCount})`;
+    undoBtn.textContent = `Undo (${undoCount})`;
     undoBtn.disabled = undoCount === 0;
   }
 
@@ -301,15 +347,21 @@
     );
   }
 
-  function buildAlbums(items) {
+  function rankScore(album, mode) {
+    if (album.isUnassigned) return -1e9;
+    const existsBonus = album.isNew ? 0.0 : 3.0;
+    if (mode === "amount") return album.count;
+    if (mode === "existing_popular") return existsBonus * 10.0 + album.count;
+    return album.count * 2.0 + existsBonus;
+  }
+
+  function buildCollections(items, mode) {
     const existingSet = new Set(plan.existing_folders || []);
     const groups = new Map();
     for (const it of items) {
       const key = it._album || albumKeyForItem(it);
       it._album = key;
-      if (!groups.has(key)) {
-        groups.set(key, []);
-      }
+      if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(it);
     }
 
@@ -323,7 +375,8 @@
       const avgConfidence =
         list.reduce((acc, x) => acc + Number(x.confidence || 0), 0) /
         Math.max(1, list.length);
-      albums.push({
+      const isNew = !isUnassigned && !existingSet.has(key);
+      const album = {
         key,
         title,
         isUnassigned,
@@ -335,16 +388,18 @@
         newCount,
         reviewCount,
         avgConfidence,
-        isNew: !isUnassigned && !existingSet.has(key),
-      });
+        isNew,
+      };
+      album.rank = rankScore(album, mode);
+      albums.push(album);
     }
 
     albums.sort((a, b) => {
       if (a.isUnassigned !== b.isUnassigned) return a.isUnassigned ? 1 : -1;
-      if (sortMode === "folder_az" || sortMode === "filename_az") {
+      if (mode === "folder_az" || mode === "filename_az") {
         return a.title.localeCompare(b.title);
       }
-      if (b.count !== a.count) return b.count - a.count;
+      if (Math.abs(b.rank - a.rank) > 1e-6) return b.rank - a.rank;
       if (Math.abs(b.avgConfidence - a.avgConfidence) > 1e-6) {
         return b.avgConfidence - a.avgConfidence;
       }
@@ -371,7 +426,6 @@
         (a, b) => Number(b.confidence || 0) - Number(a.confidence || 0)
       );
     }
-    // Default: most_suggested (group by largest suggested folder count first)
     const counts = new Map();
     for (const it of list) {
       const k = it._album || albumKeyForItem(it);
@@ -435,27 +489,7 @@
     el("modalBody").innerHTML = "";
   }
 
-  // --- Scan Folder Modal & Directory Browser ---
-  function openScanModal() {
-    if (demoMode) {
-      showToast("Scanning folders requires a connected local companion server.", {
-        error: true,
-      });
-      return;
-    }
-    el("scanSourceInput").value =
-      plan.ccc_dir || (plan.metadata && plan.metadata.ccc_dir) || "";
-    el("scanPicturesInput").value =
-      plan.pictures_dir || (plan.metadata && plan.metadata.pictures_dir) || "";
-    el("folderBrowser").classList.add("hidden");
-    el("scanModal").classList.remove("hidden");
-    pollScanStatusOnce();
-  }
-
-  function closeScanModal() {
-    el("scanModal").classList.add("hidden");
-  }
-
+  // --- Shared Directory Browser ---
   async function browseInto(path, cfg) {
     try {
       const url = `${apiBase}/api/browse?path=${encodeURIComponent(path || "")}`;
@@ -548,119 +582,51 @@
     };
   }
 
-  function browsePath(path) {
-    return browseInto(path, scanBrowserConfig());
+  // --- Folders & Scan Modal ---
+  function openScanModal() {
+    if (demoMode) {
+      showToast("Configuring folders or scanning requires the local companion server.", {
+        error: true,
+      });
+      return;
+    }
+    el("scanSourceInput").value =
+      plan.ccc_dir || (plan.metadata && plan.metadata.ccc_dir) || "";
+    el("scanPicturesInput").value =
+      plan.pictures_dir || (plan.metadata && plan.metadata.pictures_dir) || "";
+    el("scanSecondaryInput").value = plan.secondary_dir || "";
+    el("folderBrowser").classList.add("hidden");
+    el("scanModal").classList.remove("hidden");
+    pollScanStatusOnce();
+  }
+
+  function closeScanModal() {
+    el("scanModal").classList.add("hidden");
   }
 
   function openFolderBrowser(targetInput) {
     browserTargetInput = targetInput;
     el("folderBrowser").classList.remove("hidden");
-    const seed = targetInput.value.trim();
-    browsePath(seed);
+    browseInto(targetInput.value.trim(), scanBrowserConfig());
   }
 
-  function openElsewhereModal(item, card) {
-    elsewhereItem = item;
-    elsewhereCard = card;
-    el("elsewhereFileLabel").textContent = item.rel_path;
-    el("elsewhereSubfolderInput").value = "";
-    el("elsewhereBrowser").classList.add("hidden");
-
-    const recent = plan.recent_elsewhere || [];
-    const recentWrap = el("elsewhereRecentWrap");
-    const recentChips = el("elsewhereRecentChips");
-    recentChips.innerHTML = "";
-    if (recent.length) {
-      recentWrap.classList.remove("hidden");
-      for (const r of recent) {
-        const chip = document.createElement("button");
-        chip.type = "button";
-        chip.className = "chip";
-        chip.textContent = `${r.name} (${r.path})`;
-        chip.addEventListener("click", () => {
-          el("elsewherePathInput").value = r.path;
-        });
-        recentChips.appendChild(chip);
-      }
-      if (!el("elsewherePathInput").value.trim()) {
-        el("elsewherePathInput").value = recent[0].path;
-      }
-    } else {
-      recentWrap.classList.add("hidden");
-    }
-
-    el("elsewhereModal").classList.remove("hidden");
-  }
-
-  function closeElsewhereModal() {
-    el("elsewhereModal").classList.add("hidden");
-    elsewhereItem = null;
-    elsewhereCard = null;
-  }
-
-  function joinPaths(base, sub) {
-    const b = base.replace(/[\\/]+$/, "");
-    const s = sub.replace(/^[\\/]+|[\\/]+$/g, "");
-    if (!s) return base;
-    const sep = b.includes("\\") ? "\\" : "/";
-    return `${b}${sep}${s}`;
-  }
-
-  async function handleConfirmElsewhere() {
-    if (!elsewhereItem || !elsewhereCard) return;
-    const basePath = el("elsewherePathInput").value.trim();
-    const sub = el("elsewhereSubfolderInput").value.trim();
-    if (!basePath) {
-      showToast("Pick or enter a destination folder first.", { error: true });
-      return;
-    }
-    const destDir = sub ? joinPaths(basePath, sub) : basePath;
-    const item = elsewhereItem;
-    const card = elsewhereCard;
-    const btn = el("elsewhereConfirmBtn");
-    btn.disabled = true;
-    btn.textContent = "Moving...";
-
+  async function handleSaveFolders() {
+    const source_dir = el("scanSourceInput").value.trim();
+    const pictures_dir = el("scanPicturesInput").value.trim();
+    const secondary_dir = el("scanSecondaryInput").value.trim();
     try {
-      let undoId = null;
-      let folderLabel = destDir;
-      if (demoMode) {
-        demoUndoStack.push({ item: { ...item }, target_folder: destDir });
-        plan.items = plan.items.filter((x) => x.rel_path !== item.rel_path);
-      } else {
-        const res = await fetch(`${apiBase}/api/move`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ rel_path: item.rel_path, dest_dir: destDir }),
-        });
-        const data = await res.json();
-        if (!res.ok || !data.ok) {
-          throw new Error(data.error || `HTTP ${res.status}`);
-        }
-        undoId = data.id || null;
-        folderLabel = data.target_folder || destDir;
-        plan.undo_count = data.undo_count ?? plan.undo_count;
-        if (Array.isArray(data.recent_elsewhere)) {
-          plan.recent_elsewhere = data.recent_elsewhere;
-        }
-        plan.items = plan.items.filter((x) => x.rel_path !== item.rel_path);
-      }
-
-      closeElsewhereModal();
-      card.classList.add("removing");
-      setTimeout(() => {
-        updateHeaderCounts();
-        renderView();
-      }, 200);
-      showToast(`Moved ${item.rel_path} → ${folderLabel}`, {
-        undoId,
-        demoUndo: demoMode,
+      const res = await fetch(`${apiBase}/api/config`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source_dir, pictures_dir, secondary_dir }),
       });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      await loadPlanFromServer();
+      closeScanModal();
+      showToast("Folders updated.");
     } catch (err) {
-      showToast(`Move failed: ${err.message}`, { error: true });
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "Move Here";
+      showToast(`Could not save folders: ${err.message}`, { error: true });
     }
   }
 
@@ -690,24 +656,21 @@
       btn.textContent = "Scanning...";
       el("scanBtn").textContent =
         st.total > 0 ? `Scanning (${st.current}/${st.total})...` : "Scanning...";
+      el("statusTeal").textContent = st.message || "Scanning...";
     } else {
       btn.disabled = false;
       btn.textContent = "Start Scan";
-      el("scanBtn").textContent = "Scan Folder...";
+      el("scanBtn").textContent = "Folders & Scan...";
     }
   }
 
   async function pollScanStatusOnce() {
     try {
-      const res = await fetch(`${apiBase}/api/scan-status`, {
-        cache: "no-store",
-      });
+      const res = await fetch(`${apiBase}/api/scan-status`, { cache: "no-store" });
       if (!res.ok) return null;
       const st = await res.json();
       renderScanState(st);
-      if (st.running && !scanPollTimer) {
-        startScanPolling();
-      }
+      if (st.running && !scanPollTimer) startScanPolling();
       return st;
     } catch (_err) {
       return null;
@@ -718,9 +681,7 @@
     if (scanPollTimer) clearInterval(scanPollTimer);
     scanPollTimer = setInterval(async () => {
       try {
-        const res = await fetch(`${apiBase}/api/scan-status`, {
-          cache: "no-store",
-        });
+        const res = await fetch(`${apiBase}/api/scan-status`, { cache: "no-store" });
         if (!res.ok) return;
         const st = await res.json();
         renderScanState(st);
@@ -729,6 +690,8 @@
           scanPollTimer = null;
           if (st.stage === "done") {
             openAlbumKey = null;
+            activeCollectionKey = null;
+            activeItemRel = null;
             await loadPlanFromServer();
             showToast(st.message || "Scan complete.");
           } else if (st.stage === "error") {
@@ -736,7 +699,7 @@
           }
         }
       } catch (_err) {
-        // Keep polling transiently
+        // Keep polling
       }
     }, 1000);
   }
@@ -744,11 +707,10 @@
   async function handleStartScan() {
     const source_dir = el("scanSourceInput").value.trim();
     const pictures_dir = el("scanPicturesInput").value.trim();
+    const secondary_dir = el("scanSecondaryInput").value.trim();
     const force_full = Boolean(el("forceFullScanChk")?.checked);
     if (!source_dir || !pictures_dir) {
-      showToast("Both source folder and destination library are required.", {
-        error: true,
-      });
+      showToast("Both source folder and primary library are required.", { error: true });
       return;
     }
     el("startScanBtn").disabled = true;
@@ -757,12 +719,10 @@
       const res = await fetch(`${apiBase}/api/scan`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ source_dir, pictures_dir, force_full }),
+        body: JSON.stringify({ source_dir, pictures_dir, secondary_dir, force_full }),
       });
       const data = await res.json();
-      if (!res.ok || !data.ok) {
-        throw new Error(data.error || `HTTP ${res.status}`);
-      }
+      if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
       renderScanState(data.scan_state);
       startScanPolling();
       showToast(`Started scanning ${source_dir}`);
@@ -773,26 +733,202 @@
     }
   }
 
-  // --- Move, Skip, Undo, Batch ---
-  async function handleMove(item, card, targetFolder, moveBtn) {
-    const dest = String(targetFolder || "").trim();
-    if (!dest) {
-      showToast("Enter or pick a target folder first.", { error: true });
+  // --- Move Elsewhere Modal ---
+  function openElsewhereModal(item, card = null) {
+    elsewhereItem = item;
+    elsewhereCard = card;
+    el("elsewhereFileLabel").textContent = item.rel_path;
+    el("elsewhereSubfolderInput").value = "";
+    el("elsewhereBrowser").classList.add("hidden");
+
+    const recent = plan.recent_elsewhere || [];
+    const recentWrap = el("elsewhereRecentWrap");
+    const recentChips = el("elsewhereRecentChips");
+    recentChips.innerHTML = "";
+    if (recent.length) {
+      recentWrap.classList.remove("hidden");
+      for (const r of recent) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "chip";
+        chip.textContent = `${r.name} (${r.path})`;
+        chip.addEventListener("click", () => {
+          el("elsewherePathInput").value = r.path;
+        });
+        recentChips.appendChild(chip);
+      }
+      if (!el("elsewherePathInput").value.trim()) {
+        el("elsewherePathInput").value = recent[0].path;
+      }
+    } else {
+      recentWrap.classList.add("hidden");
+    }
+    el("elsewhereModal").classList.remove("hidden");
+  }
+
+  function closeElsewhereModal() {
+    el("elsewhereModal").classList.add("hidden");
+    elsewhereItem = null;
+    elsewhereCard = null;
+  }
+
+  function joinPaths(base, sub) {
+    const b = base.replace(/[\\/]+$/, "");
+    const s = sub.replace(/^[\\/]+|[\\/]+$/g, "");
+    if (!s) return base;
+    const sep = b.includes("\\") ? "\\" : "/";
+    return `${b}${sep}${s}`;
+  }
+
+  async function handleConfirmElsewhere() {
+    if (!elsewhereItem) return;
+    const basePath = el("elsewherePathInput").value.trim();
+    const sub = el("elsewhereSubfolderInput").value.trim();
+    if (!basePath) {
+      showToast("Pick or enter a destination folder first.", { error: true });
       return;
     }
-    moveBtn.disabled = true;
-    moveBtn.textContent = "Moving...";
+    const destDir = sub ? joinPaths(basePath, sub) : basePath;
+    const item = elsewhereItem;
+    const card = elsewhereCard;
+    const btn = el("elsewhereConfirmBtn");
+    btn.disabled = true;
+    btn.textContent = "Moving...";
+
+    try {
+      let undoId = null;
+      let folderLabel = destDir;
+      if (demoMode) {
+        demoUndoStack.push({ item: { ...item }, target_folder: destDir });
+        plan.items = plan.items.filter((x) => x.rel_path !== item.rel_path);
+      } else {
+        const res = await fetch(`${apiBase}/api/move`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rel_path: item.rel_path, dest_dir: destDir }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        undoId = data.id || null;
+        folderLabel = data.target_folder || destDir;
+        plan.undo_count = data.undo_count ?? plan.undo_count;
+        if (Array.isArray(data.recent_elsewhere)) {
+          plan.recent_elsewhere = data.recent_elsewhere;
+        }
+        plan.items = plan.items.filter((x) => x.rel_path !== item.rel_path);
+      }
+
+      closeElsewhereModal();
+      if (card) card.classList.add("removing");
+      setTimeout(() => {
+        updateHeaderCounts();
+        renderView();
+      }, card ? 180 : 0);
+      showToast(`Moved ${item.rel_path} → ${folderLabel}`, {
+        undoId,
+        demoUndo: demoMode,
+      });
+    } catch (err) {
+      showToast(`Move failed: ${err.message}`, { error: true });
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Move Here";
+    }
+  }
+
+  // --- Chunk File Picker Modal ---
+  function renderChunkList() {
+    const q = el("chunkSearchInput").value.trim().toLowerCase();
+    const list = el("chunkFileList");
+    list.innerHTML = "";
+    const matching = (plan.items || []).filter(
+      (it) => !q || it.rel_path.toLowerCase().includes(q) || String(it.target_folder || "").toLowerCase().includes(q)
+    );
+    const slice = matching.slice(0, 150);
+    const frag = document.createDocumentFragment();
+    for (const it of slice) {
+      const row = document.createElement("label");
+      row.className = "chunk-item";
+      const checked = chunkSelected.has(it.rel_path);
+      row.innerHTML = `
+        <input type="checkbox" ${checked ? "checked" : ""} />
+        ${it.thumb_rel ? `<img loading="lazy" src="${esc(mediaUrl(it.thumb_rel))}" alt="">` : ""}
+        <div class="chunk-item-meta">
+          <div class="chunk-item-name" title="${esc(it.rel_path)}">${esc(it.rel_path)}</div>
+          <div class="muted small">${esc(it.target_folder || "No suggestion")}</div>
+        </div>
+      `;
+      const chk = row.querySelector("input");
+      chk.addEventListener("change", () => {
+        if (chk.checked) chunkSelected.add(it.rel_path);
+        else chunkSelected.delete(it.rel_path);
+        syncChunkCount();
+      });
+      frag.appendChild(row);
+    }
+    list.appendChild(frag);
+    syncChunkCount();
+  }
+
+  function syncChunkCount() {
+    const n = chunkSelected.size;
+    el("chunkSelectedLbl").textContent = `${n} file${n === 1 ? "" : "s"} selected`;
+    const btn = el("chunkConfirmBtn");
+    btn.textContent = `Move Selected (${n})`;
+    btn.disabled = n === 0;
+  }
+
+  function openChunkModal() {
+    chunkSelected = new Set();
+    el("chunkSearchInput").value = "";
+    el("chunkFolderInput").value = "";
+    el("chunkElsewhereInput").value = "";
+    el("chunkMoveModal").classList.remove("hidden");
+    renderChunkList();
+  }
+
+  function closeChunkModal() {
+    el("chunkMoveModal").classList.add("hidden");
+  }
+
+  async function handleConfirmChunkMove() {
+    if (!chunkSelected.size) return;
+    const root = el("chunkRootSelect").value;
+    const tf = el("chunkFolderInput").value.trim();
+    const dd = el("chunkElsewhereInput").value.trim();
+    if (root === "elsewhere" && !dd) {
+      showToast("Enter a destination path for Elsewhere.", { error: true });
+      return;
+    }
+    if (root !== "elsewhere" && !tf) {
+      showToast("Enter or pick a flat subfolder name.", { error: true });
+      return;
+    }
+    const moves = Array.from(chunkSelected).map((rp) =>
+      root === "elsewhere"
+        ? { rel_path: rp, dest_dir: dd }
+        : { rel_path: rp, target_folder: tf, target_root: root }
+    );
+    closeChunkModal();
+    await executeRawBatch(moves, `chunk (${moves.length} files)`);
+  }
+
+  // --- Core Move, Skip, Undo, Batch ---
+  async function moveSingleItem(item, targetFolder, targetRoot = "primary", card = null) {
+    const dest = String(targetFolder || "").trim();
+    if (!dest) {
+      showToast("Enter or pick a flat subfolder first.", { error: true });
+      return false;
+    }
 
     try {
       let undoId = null;
       if (demoMode) {
-        demoUndoStack.push({
-          item: { ...item },
-          target_folder: dest,
-        });
-        if (!plan.existing_folders.includes(dest)) {
-          plan.existing_folders.push(dest);
-          plan.existing_folders.sort((a, b) => a.localeCompare(b));
+        demoUndoStack.push({ item: { ...item }, target_folder: dest, target_root: targetRoot });
+        const list = targetRoot === "secondary" ? plan.secondary_folders : plan.existing_folders;
+        if (!list.includes(dest)) {
+          list.push(dest);
+          list.sort((a, b) => a.localeCompare(b));
         }
         plan.items = plan.items.filter((x) => x.rel_path !== item.rel_path);
       } else {
@@ -802,39 +938,37 @@
           body: JSON.stringify({
             rel_path: item.rel_path,
             target_folder: dest,
+            target_root: targetRoot,
           }),
         });
         const data = await res.json();
-        if (!res.ok || !data.ok) {
-          throw new Error(data.error || `HTTP ${res.status}`);
-        }
+        if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
         undoId = data.id || null;
-        if (Array.isArray(data.existing_folders)) {
-          plan.existing_folders = data.existing_folders;
-        }
+        if (Array.isArray(data.existing_folders)) plan.existing_folders = data.existing_folders;
+        if (Array.isArray(data.secondary_folders)) plan.secondary_folders = data.secondary_folders;
         plan.undo_count = data.undo_count ?? plan.undo_count;
         plan.items = plan.items.filter((x) => x.rel_path !== item.rel_path);
       }
 
-      card.classList.add("removing");
+      if (card) card.classList.add("removing");
       setTimeout(() => {
-        populateDatalist();
+        populateDatalists();
         updateHeaderCounts();
         renderView();
-      }, 200);
+      }, card ? 180 : 0);
 
       showToast(`Moved ${item.rel_path} → ${dest}`, {
         undoId,
         demoUndo: demoMode,
       });
+      return true;
     } catch (err) {
-      moveBtn.disabled = false;
-      moveBtn.textContent = "Move";
       showToast(`Move failed: ${err.message}`, { error: true });
+      return false;
     }
   }
 
-  async function handleDismiss(item, card) {
+  async function handleDismiss(item, card = null) {
     try {
       if (!demoMode) {
         const res = await fetch(`${apiBase}/api/dismiss`, {
@@ -843,16 +977,14 @@
           body: JSON.stringify({ rel_path: item.rel_path }),
         });
         const data = await res.json();
-        if (!res.ok || !data.ok) {
-          throw new Error(data.error || `HTTP ${res.status}`);
-        }
+        if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
       }
       plan.items = plan.items.filter((x) => x.rel_path !== item.rel_path);
-      card.classList.add("removing");
+      if (card) card.classList.add("removing");
       setTimeout(() => {
         updateHeaderCounts();
         renderView();
-      }, 180);
+      }, card ? 160 : 0);
     } catch (err) {
       showToast(`Skip failed: ${err.message}`, { error: true });
     }
@@ -865,6 +997,8 @@
         if (!rec) return;
         rec.item._album = albumKeyForItem(rec.item);
         plan.items.unshift(rec.item);
+        activeCollectionKey = rec.item._album;
+        activeItemRel = rec.item.rel_path;
         updateHeaderCounts();
         renderView();
         showToast(`Restored ${rec.item.rel_path}`);
@@ -876,18 +1010,17 @@
         body: JSON.stringify(moveId ? { id: moveId } : {}),
       });
       const data = await res.json();
-      if (!res.ok || !data.ok) {
-        throw new Error(data.error || `HTTP ${res.status}`);
-      }
+      if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
       if (data.restored) {
         data.restored._album = albumKeyForItem(data.restored);
         plan.items.unshift(data.restored);
+        activeCollectionKey = data.restored._album;
+        activeItemRel = data.restored.rel_path;
       }
-      if (Array.isArray(data.existing_folders)) {
-        plan.existing_folders = data.existing_folders;
-      }
+      if (Array.isArray(data.existing_folders)) plan.existing_folders = data.existing_folders;
+      if (Array.isArray(data.secondary_folders)) plan.secondary_folders = data.secondary_folders;
       plan.undo_count = data.undo_count ?? 0;
-      populateDatalist();
+      populateDatalists();
       updateHeaderCounts();
       renderView();
       showToast(`Restored ${data.rel_path}`);
@@ -896,65 +1029,46 @@
     }
   }
 
-  async function executeBatchMoves(candidates, label) {
-    const valid = candidates.filter(
-      (it) => String(it.target_folder || "").trim() !== ""
-    );
-    if (!valid.length) {
-      showToast("No items have a target folder set.", { error: true });
+  async function executeRawBatch(moves, label) {
+    if (!moves.length) {
+      showToast("No items with a valid destination.", { error: true });
       return;
     }
-    const ok = window.confirm(
-      `Move ${valid.length} item(s)${label ? ` (${label})` : ""} to their target folders?`
-    );
+    const ok = window.confirm(`Move ${moves.length} item(s)${label ? ` (${label})` : ""}?`);
     if (!ok) return;
 
-    const btn = el("moveVisibleBtn");
-    const albumBtn = el("albumMoveAllBtn");
-    btn.disabled = true;
-    albumBtn.disabled = true;
     try {
       if (demoMode) {
-        for (const it of valid) {
-          demoUndoStack.push({ item: { ...it }, target_folder: it.target_folder });
-          if (!plan.existing_folders.includes(it.target_folder)) {
-            plan.existing_folders.push(it.target_folder);
-            plan.existing_folders.sort((a, b) => a.localeCompare(b));
-          }
+        const movedRels = new Set(moves.map((m) => m.rel_path));
+        for (const m of moves) {
+          const it = plan.items.find((x) => x.rel_path === m.rel_path);
+          if (it) demoUndoStack.push({ item: { ...it }, target_folder: m.target_folder || m.dest_dir });
         }
-        const movedSet = new Set(valid.map((x) => x.rel_path));
-        plan.items = plan.items.filter((x) => !movedSet.has(x.rel_path));
-        populateDatalist();
+        plan.items = plan.items.filter((x) => !movedRels.has(x.rel_path));
+        populateDatalists();
         updateHeaderCounts();
         renderView();
-        showToast(`Moved ${valid.length} demo item(s).`);
+        showToast(`Moved ${moves.length} demo item(s).`);
         return;
       }
 
       const res = await fetch(`${apiBase}/api/move-batch`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          moves: valid.map((it) => ({
-            rel_path: it.rel_path,
-            target_folder: it.target_folder,
-          })),
-        }),
+        body: JSON.stringify({ moves }),
       });
       const data = await res.json();
-      if (!res.ok || !data.ok) {
-        throw new Error(data.error || `HTTP ${res.status}`);
-      }
+      if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
       const doneSet = new Set([
         ...(data.moved || []).map((x) => x.rel_path),
         ...(data.skipped || []).map((x) => x.rel_path),
       ]);
       plan.items = plan.items.filter((x) => !doneSet.has(x.rel_path));
-      if (Array.isArray(data.existing_folders)) {
-        plan.existing_folders = data.existing_folders;
-      }
+      if (Array.isArray(data.existing_folders)) plan.existing_folders = data.existing_folders;
+      if (Array.isArray(data.secondary_folders)) plan.secondary_folders = data.secondary_folders;
+      if (Array.isArray(data.recent_elsewhere)) plan.recent_elsewhere = data.recent_elsewhere;
       plan.undo_count = data.undo_count ?? plan.undo_count;
-      populateDatalist();
+      populateDatalists();
       updateHeaderCounts();
       renderView();
       showToast(
@@ -962,12 +1076,202 @@
       );
     } catch (err) {
       showToast(`Batch move failed: ${err.message}`, { error: true });
-    } finally {
-      btn.disabled = false;
-      albumBtn.disabled = false;
     }
   }
 
+  function executeBatchMoves(candidates, label, targetRoot = "primary") {
+    const moves = candidates
+      .filter((it) => String(it.target_folder || "").trim() !== "")
+      .map((it) => ({
+        rel_path: it.rel_path,
+        target_folder: it.target_folder,
+        target_root: targetRoot,
+      }));
+    return executeRawBatch(moves, label);
+  }
+
+  // --- Organizer 3-Column Cockpit Renderer ---
+  function getOrganizerState() {
+    const items = filteredItems();
+    const collections = buildCollections(items, rankMode);
+    el("collectionsCountLbl").textContent = `${collections.length}`;
+
+    let activeCol = collections.find((c) => c.key === activeCollectionKey) || collections[0] || null;
+    activeCollectionKey = activeCol ? activeCol.key : null;
+
+    let queue = activeCol ? activeCol.items : [];
+    let currentItem = queue.find((it) => it.rel_path === activeItemRel) || queue[0] || null;
+    activeItemRel = currentItem ? currentItem.rel_path : null;
+    return { collections, activeCol, queue, currentItem };
+  }
+
+  function syncOrgFolderDatalistAndBadge() {
+    const root = el("orgRootSelect").value;
+    const input = el("orgFolderInput");
+    input.setAttribute("list", root === "secondary" ? "secondary-folders" : "existing-folders");
+    const folderSet = new Set(
+      root === "secondary" ? plan.secondary_folders || [] : plan.existing_folders || []
+    );
+    const val = input.value.trim();
+    el("orgNewBadge").classList.toggle("hidden", !val || folderSet.has(val));
+  }
+
+  function renderOrganizer() {
+    const { collections, activeCol, queue, currentItem } = getOrganizerState();
+
+    // 1. Left Ranked Collections Listbox
+    const listEl = el("collectionsList");
+    listEl.innerHTML = "";
+    if (!collections.length) {
+      listEl.innerHTML = '<div class="preview-placeholder">No matching collections.</div>';
+    } else {
+      const frag = document.createDocumentFragment();
+      for (const col of collections) {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "coll-row" + (activeCol && col.key === activeCol.key ? " active" : "");
+        const tagLabel = col.isUnassigned ? "None" : col.isNew ? "New" : "Existing";
+        row.innerHTML = `
+          <span class="coll-left">
+            <span class="coll-count">${col.count}</span>
+            <span class="coll-name">${esc(col.title)}</span>
+          </span>
+          <span class="coll-tag ${col.isNew ? "new" : ""}">${tagLabel}</span>
+        `;
+        row.addEventListener("click", () => {
+          activeCollectionKey = col.key;
+          activeItemRel = col.items[0] ? col.items[0].rel_path : null;
+          renderOrganizer();
+        });
+        frag.appendChild(row);
+      }
+      listEl.appendChild(frag);
+    }
+
+    // 2. Center Preview + Filmstrip
+    const stage = el("previewStage");
+    const strip = el("previewFilmstrip");
+    stage.innerHTML = "";
+    strip.innerHTML = "";
+
+    if (!currentItem) {
+      stage.innerHTML =
+        '<div class="preview-placeholder">Scan a folder or pick a collection on the left to begin.</div>';
+      strip.classList.add("hidden");
+      el("previewIndexLbl").textContent = "0 / 0";
+      el("orgContent").classList.add("hidden");
+      el("orgEmptyState").classList.remove("hidden");
+      el("orgBucketBadge").classList.add("hidden");
+      return;
+    }
+
+    const idx = queue.findIndex((x) => x.rel_path === currentItem.rel_path);
+    el("previewIndexLbl").textContent = `${idx + 1} / ${queue.length}`;
+    el("prevItemBtn").disabled = queue.length <= 1;
+    el("nextItemBtn").disabled = queue.length <= 1;
+
+    if (currentItem.is_video && !demoMode) {
+      const vid = document.createElement("video");
+      vid.src = fullMediaUrl(currentItem.rel_path);
+      vid.controls = true;
+      vid.loop = true;
+      stage.appendChild(vid);
+    } else {
+      const img = document.createElement("img");
+      img.src = fullMediaUrl(currentItem.rel_path) || mediaUrl(currentItem.thumb_rel);
+      img.alt = currentItem.rel_path;
+      img.onerror = () => {
+        if (currentItem.thumb_rel) img.src = mediaUrl(currentItem.thumb_rel);
+      };
+      img.addEventListener("click", () => openLightbox(currentItem));
+      stage.appendChild(img);
+    }
+
+    if (queue.length > 1) {
+      strip.classList.remove("hidden");
+      const sFrag = document.createDocumentFragment();
+      for (const qItem of queue.slice(0, 60)) {
+        const tb = document.createElement("button");
+        tb.type = "button";
+        tb.className = "film-thumb" + (qItem.rel_path === currentItem.rel_path ? " active" : "");
+        tb.title = qItem.rel_path;
+        if (qItem.thumb_rel) {
+          const im = document.createElement("img");
+          im.loading = "lazy";
+          im.src = mediaUrl(qItem.thumb_rel);
+          tb.appendChild(im);
+        }
+        tb.addEventListener("click", () => {
+          activeItemRel = qItem.rel_path;
+          renderOrganizer();
+        });
+        sFrag.appendChild(tb);
+      }
+      strip.appendChild(sFrag);
+    } else {
+      strip.classList.add("hidden");
+    }
+
+    // 3. Right Organize Pane
+    el("orgEmptyState").classList.add("hidden");
+    el("orgContent").classList.remove("hidden");
+
+    const badge = el("orgBucketBadge");
+    badge.classList.remove("hidden");
+    badge.textContent = currentItem.bucket;
+
+    const sizeKB = (Number(currentItem.file_size || 0) / 1024).toFixed(1);
+    el("orgFileName").textContent = `${currentItem.rel_path}  (${queue.length} left · ${sizeKB} KB)`;
+    el("orgReason").textContent = currentItem.reason || "No reasoning recorded.";
+
+    const wdText =
+      (currentItem.wd14_characters || [])
+        .slice(0, 3)
+        .map((x) => `${x[0]} (${Number(x[1]).toFixed(2)})`)
+        .join(", ") || "none";
+    const sigText =
+      (currentItem.siglip_top3 || [])
+        .slice(0, 3)
+        .map((x) => `${x.folder} (${Number(x.score).toFixed(2)})`)
+        .join(", ") || "none";
+    el("orgSignals").innerHTML = `<div><b>WD14:</b> ${esc(wdText)}</div><div><b>SigLIP2:</b> ${esc(sigText)}</div>`;
+
+    const folderInput = el("orgFolderInput");
+    folderInput.value = currentItem.target_folder || "";
+    syncOrgFolderDatalistAndBadge();
+
+    const chips = el("orgChips");
+    chips.innerHTML = "";
+    for (const s of buildSuggestions(currentItem)) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "chip" + (s === folderInput.value.trim() ? " selected" : "");
+      chip.textContent = s;
+      chip.addEventListener("click", () => {
+        folderInput.value = s;
+        currentItem.target_folder = s;
+        syncOrgFolderDatalistAndBadge();
+        chips.querySelectorAll(".chip").forEach((c) => {
+          c.classList.toggle("selected", c.textContent === s);
+        });
+      });
+      chips.appendChild(chip);
+    }
+
+    const suggested = String(currentItem.target_folder || "").trim();
+    const approveBtn = el("orgApproveBtn");
+    approveBtn.disabled = !suggested;
+    approveBtn.textContent = suggested
+      ? `Approve & Move → ${suggested} (Enter)`
+      : "Pick or Type a Folder Below";
+
+    const moveAllBtn = el("orgMoveAllBtn");
+    const movableCount = queue.filter((x) => String(x.target_folder || "").trim() !== "").length;
+    moveAllBtn.disabled = movableCount === 0;
+    moveAllBtn.textContent = `Move All in Collection (${movableCount})`;
+  }
+
+  // --- Albums & Grid Views ---
   function renderAlbumOverview(items) {
     const albumsGrid = el("albumsGrid");
     const grid = el("grid");
@@ -977,7 +1281,7 @@
     albumHeader.classList.add("hidden");
     el("loadMoreWrap").classList.add("hidden");
 
-    const albums = buildAlbums(items);
+    const albums = buildCollections(items, sortMode);
     albumsGrid.innerHTML = "";
     el("emptyState").classList.toggle("hidden", albums.length > 0);
 
@@ -1000,7 +1304,7 @@
         .map((it) =>
           it.thumb_rel
             ? `<img loading="lazy" src="${esc(mediaUrl(it.thumb_rel))}" alt="">`
-            : `<div class="collage-placeholder">${esc(it.rel_path)}</div>`
+            : `<div class="preview-placeholder">${esc(it.rel_path)}</div>`
         )
         .join("");
 
@@ -1016,10 +1320,10 @@
           </div>
           <div class="album-meta">${esc(breakdown)}</div>
           <div class="album-actions">
-            <button class="btn accent open-album-btn" type="button">Open Album (${album.count})</button>
+            <button class="btn primary open-album-btn" type="button">Open Album (${album.count})</button>
             ${
               !album.isUnassigned
-                ? `<button class="btn subtle move-album-btn" type="button" title="Move all ${album.count} items to ${esc(album.title)}">Move All</button>`
+                ? `<button class="btn subtle move-album-btn" type="button">Move All</button>`
                 : ""
             }
           </div>
@@ -1144,11 +1448,11 @@
       input.addEventListener("keydown", (e) => {
         if (e.key === "Enter") {
           e.preventDefault();
-          handleMove(item, card, input.value, moveBtn);
+          moveSingleItem(item, input.value, "primary", card);
         }
       });
       moveBtn.addEventListener("click", () =>
-        handleMove(item, card, input.value, moveBtn)
+        moveSingleItem(item, input.value, "primary", card)
       );
       otherBtn.addEventListener("click", () => openElsewhereModal(item, card));
       skipBtn.addEventListener("click", () => handleDismiss(item, card));
@@ -1158,23 +1462,39 @@
     grid.appendChild(frag);
   }
 
-  function syncViewButtons() {
+  function syncModeControls() {
+    el("viewOrganizerBtn").classList.toggle("active", viewMode === "organizer");
     el("viewAlbumsBtn").classList.toggle("active", viewMode === "albums");
     el("viewGridBtn").classList.toggle("active", viewMode === "grid");
+    el("rankSelect").value = rankMode;
     el("sortSelect").value = sortMode;
+    el("orgSearchBox").value = searchText;
+    el("searchBox").value = searchText;
+
+    document.querySelectorAll(".mini-tab, .tab").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.bucket === activeBucket);
+    });
   }
 
   function renderView() {
-    syncViewButtons();
-    const items = filteredItems();
+    syncModeControls();
+    const isOrg = viewMode === "organizer";
+    el("organizerWorkspace").classList.toggle("hidden", !isOrg);
+    el("legacyControls").classList.toggle("hidden", isOrg);
+    el("legacyMain").classList.toggle("hidden", isOrg);
 
+    if (isOrg) {
+      renderOrganizer();
+      return;
+    }
+
+    const items = filteredItems();
     if (viewMode === "albums" && openAlbumKey === null) {
       renderAlbumOverview(items);
       return;
     }
 
     el("albumsGrid").classList.add("hidden");
-
     if (viewMode === "albums" && openAlbumKey !== null) {
       const albumItems = items.filter(
         (it) => (it._album || albumKeyForItem(it)) === openAlbumKey
@@ -1208,20 +1528,24 @@
       const data = await res.json();
       plan = data;
       stampAlbums(plan.items);
-      const srcLabel = plan.source_name || "Source";
-      const libLabel = plan.library_name || "Library";
-      el("subtitleMeta").textContent =
-        `Source: ${srcLabel} → Library: ${libLabel} (${(plan.existing_folders || []).length} folders)`;
-      setStatus("online", `Connected (${apiBase || window.location.origin})`);
-      populateDatalist();
+      setStatus("online", `Connected`);
+      populateDatalists();
       updateHeaderCounts();
       renderView();
       pollScanStatusOnce();
     } catch (_err) {
-      setStatus("offline", "Companion Offline");
-      el("subtitleMeta").textContent =
-        "Local companion not reachable. Start `organizer serve` or load Demo Data.";
+      setStatus("offline", "Offline");
+      el("statusTeal").textContent = "Companion offline";
     }
+  }
+
+  function stepOrganizerItem(delta) {
+    const { queue, currentItem } = getOrganizerState();
+    if (!queue.length || !currentItem) return;
+    const idx = queue.findIndex((x) => x.rel_path === currentItem.rel_path);
+    const nextIdx = (idx + delta + queue.length) % queue.length;
+    activeItemRel = queue[nextIdx].rel_path;
+    renderOrganizer();
   }
 
   function wireEvents() {
@@ -1242,16 +1566,119 @@
       demoMode = true;
       demoUndoStack = [];
       openAlbumKey = null;
+      activeCollectionKey = null;
+      activeItemRel = null;
       plan = buildDemoPlan();
-      setStatus("demo", "Demo Mode (in-memory)");
-      el("subtitleMeta").textContent = "Interactive Demo Mode — moves update in memory only.";
-      populateDatalist();
+      setStatus("demo", "Demo Mode");
+      populateDatalists();
       updateHeaderCounts();
       renderView();
     });
 
     el("undoBtn").addEventListener("click", () => handleUndo(null));
     el("scanBtn").addEventListener("click", openScanModal);
+    el("chunkMoveBtn").addEventListener("click", openChunkModal);
+
+    // View mode switching
+    el("viewOrganizerBtn").addEventListener("click", () => {
+      viewMode = "organizer";
+      localStorage.setItem("organizer_view_mode", viewMode);
+      renderView();
+    });
+    el("viewAlbumsBtn").addEventListener("click", () => {
+      viewMode = "albums";
+      openAlbumKey = null;
+      localStorage.setItem("organizer_view_mode", viewMode);
+      renderView();
+    });
+    el("viewGridBtn").addEventListener("click", () => {
+      viewMode = "grid";
+      openAlbumKey = null;
+      localStorage.setItem("organizer_view_mode", viewMode);
+      renderView();
+    });
+
+    // Organizer cockpit controls
+    el("rankSelect").addEventListener("change", (e) => {
+      rankMode = e.target.value;
+      localStorage.setItem("organizer_rank_mode", rankMode);
+      renderOrganizer();
+    });
+    el("prevItemBtn").addEventListener("click", () => stepOrganizerItem(-1));
+    el("nextItemBtn").addEventListener("click", () => stepOrganizerItem(1));
+    el("orgRootSelect").addEventListener("change", syncOrgFolderDatalistAndBadge);
+    el("orgFolderInput").addEventListener("input", syncOrgFolderDatalistAndBadge);
+    el("orgFolderInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const { currentItem } = getOrganizerState();
+        if (currentItem) {
+          moveSingleItem(
+            currentItem,
+            el("orgFolderInput").value,
+            el("orgRootSelect").value
+          );
+        }
+      }
+    });
+    el("orgApproveBtn").addEventListener("click", () => {
+      const { currentItem } = getOrganizerState();
+      if (!currentItem) return;
+      moveSingleItem(currentItem, currentItem.target_folder, "primary");
+    });
+    el("orgMoveCustomBtn").addEventListener("click", () => {
+      const { currentItem } = getOrganizerState();
+      if (!currentItem) return;
+      moveSingleItem(
+        currentItem,
+        el("orgFolderInput").value,
+        el("orgRootSelect").value
+      );
+    });
+    el("orgMoveAllBtn").addEventListener("click", () => {
+      const { activeCol, queue } = getOrganizerState();
+      if (!activeCol || !queue.length) return;
+      executeBatchMoves(
+        queue,
+        `collection "${activeCol.title}"`,
+        el("orgRootSelect").value
+      );
+    });
+    el("orgElsewhereBtn").addEventListener("click", () => {
+      const { currentItem } = getOrganizerState();
+      if (currentItem) openElsewhereModal(currentItem);
+    });
+    el("orgSkipBtn").addEventListener("click", () => {
+      const { currentItem } = getOrganizerState();
+      if (currentItem) handleDismiss(currentItem);
+    });
+
+    // Bucket tabs & search synced across Organizer / Albums / Grid
+    document.querySelectorAll(".mini-tab, .tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        activeBucket = btn.dataset.bucket;
+        openAlbumKey = null;
+        activeCollectionKey = null;
+        activeItemRel = null;
+        visibleLimit = PAGE_SIZE;
+        renderView();
+      });
+    });
+
+    const onSearch = (e) => {
+      searchText = e.target.value.trim();
+      visibleLimit = PAGE_SIZE;
+      renderView();
+    };
+    el("orgSearchBox").addEventListener("input", onSearch);
+    el("searchBox").addEventListener("input", onSearch);
+
+    el("sortSelect").addEventListener("change", (e) => {
+      sortMode = e.target.value;
+      localStorage.setItem("organizer_sort_mode", sortMode);
+      visibleLimit = PAGE_SIZE;
+      renderView();
+    });
 
     el("moveVisibleBtn").addEventListener("click", () => {
       const items = filteredItems();
@@ -1267,35 +1694,12 @@
       }
     });
 
-    // View mode & sorting
-    el("viewAlbumsBtn").addEventListener("click", () => {
-      viewMode = "albums";
-      openAlbumKey = null;
-      localStorage.setItem("organizer_view_mode", viewMode);
-      renderView();
-    });
-
-    el("viewGridBtn").addEventListener("click", () => {
-      viewMode = "grid";
-      openAlbumKey = null;
-      localStorage.setItem("organizer_view_mode", viewMode);
-      renderView();
-    });
-
-    el("sortSelect").addEventListener("change", (e) => {
-      sortMode = e.target.value;
-      localStorage.setItem("organizer_sort_mode", sortMode);
-      visibleLimit = PAGE_SIZE;
-      renderView();
-    });
-
-    // Album Detail Bar actions
+    // Album Detail Bar
     el("albumBackBtn").addEventListener("click", () => {
       openAlbumKey = null;
       visibleLimit = PAGE_SIZE;
       renderView();
     });
-
     el("albumRetargetBtn").addEventListener("click", () => {
       if (openAlbumKey === null) return;
       const newTarget = el("albumTargetInput").value.trim();
@@ -1316,7 +1720,6 @@
           : `Cleared target on ${items.length} item(s)`
       );
     });
-
     el("albumMoveAllBtn").addEventListener("click", () => {
       if (openAlbumKey === null) return;
       const albumItems = filteredItems().filter(
@@ -1325,7 +1728,7 @@
       executeBatchMoves(albumItems, `album "${openAlbumKey}"`);
     });
 
-    // Scan Modal events
+    // Scan Modal
     el("scanCloseBtn").addEventListener("click", closeScanModal);
     el("scanBackdrop").addEventListener("click", closeScanModal);
     el("browseSourceBtn").addEventListener("click", () =>
@@ -1334,9 +1737,14 @@
     el("browsePicturesBtn").addEventListener("click", () =>
       openFolderBrowser(el("scanPicturesInput"))
     );
-    el("browserDrivesBtn").addEventListener("click", () => browsePath(""));
+    el("browseSecondaryBtn").addEventListener("click", () =>
+      openFolderBrowser(el("scanSecondaryInput"))
+    );
+    el("browserDrivesBtn").addEventListener("click", () =>
+      browseInto("", scanBrowserConfig())
+    );
     el("browserUpBtn").addEventListener("click", () =>
-      browsePath(browserParentPath)
+      browseInto(browserParentPath, scanBrowserConfig())
     );
     el("browserUseBtn").addEventListener("click", () => {
       if (browserTargetInput && browserCurrentPath) {
@@ -1344,9 +1752,38 @@
       }
       el("folderBrowser").classList.add("hidden");
     });
+    el("saveFoldersBtn").addEventListener("click", handleSaveFolders);
     el("startScanBtn").addEventListener("click", handleStartScan);
 
-    // Move Elsewhere Modal events
+    // Chunk File Picker Modal
+    el("chunkCloseBtn").addEventListener("click", closeChunkModal);
+    el("chunkBackdrop").addEventListener("click", closeChunkModal);
+    el("chunkSearchInput").addEventListener("input", renderChunkList);
+    el("chunkSelectAllBtn").addEventListener("click", () => {
+      const q = el("chunkSearchInput").value.trim().toLowerCase();
+      for (const it of (plan.items || []).filter(
+        (x) => !q || x.rel_path.toLowerCase().includes(q)
+      ).slice(0, 150)) {
+        chunkSelected.add(it.rel_path);
+      }
+      renderChunkList();
+    });
+    el("chunkClearBtn").addEventListener("click", () => {
+      chunkSelected.clear();
+      renderChunkList();
+    });
+    el("chunkRootSelect").addEventListener("change", (e) => {
+      const v = e.target.value;
+      el("chunkSubfolderGroup").classList.toggle("hidden", v === "elsewhere");
+      el("chunkElsewhereGroup").classList.toggle("hidden", v !== "elsewhere");
+      el("chunkFolderInput").setAttribute(
+        "list",
+        v === "secondary" ? "secondary-folders" : "existing-folders"
+      );
+    });
+    el("chunkConfirmBtn").addEventListener("click", handleConfirmChunkMove);
+
+    // Move Elsewhere Modal
     el("elsewhereCloseBtn").addEventListener("click", closeElsewhereModal);
     el("elsewhereBackdrop").addEventListener("click", closeElsewhereModal);
     el("elsewhereBrowseBtn").addEventListener("click", () => {
@@ -1371,23 +1808,6 @@
     });
     el("elsewhereConfirmBtn").addEventListener("click", handleConfirmElsewhere);
 
-    document.querySelectorAll(".tab").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        activeBucket = btn.dataset.bucket;
-        openAlbumKey = null;
-        visibleLimit = PAGE_SIZE;
-        renderView();
-      });
-    });
-
-    el("searchBox").addEventListener("input", (e) => {
-      searchText = e.target.value.trim();
-      visibleLimit = PAGE_SIZE;
-      renderView();
-    });
-
     el("loadMoreBtn").addEventListener("click", () => {
       visibleLimit += PAGE_SIZE;
       renderView();
@@ -1395,11 +1815,46 @@
 
     el("modalCloseBtn").addEventListener("click", closeLightbox);
     el("modalBackdrop").addEventListener("click", closeLightbox);
+
+    // Global Keyboard Shortcuts
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         closeLightbox();
         closeScanModal();
         closeElsewhereModal();
+        closeChunkModal();
+        return;
+      }
+      const anyModalOpen =
+        !el("lightboxModal").classList.contains("hidden") ||
+        !el("scanModal").classList.contains("hidden") ||
+        !el("elsewhereModal").classList.contains("hidden") ||
+        !el("chunkMoveModal").classList.contains("hidden");
+      if (anyModalOpen) return;
+
+      const tag = document.activeElement?.tagName;
+      const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !isTyping) {
+        e.preventDefault();
+        handleUndo(null);
+        return;
+      }
+
+      if (viewMode === "organizer") {
+        if (e.key === "ArrowRight" && !isTyping) {
+          e.preventDefault();
+          stepOrganizerItem(1);
+        } else if (e.key === "ArrowLeft" && !isTyping) {
+          e.preventDefault();
+          stepOrganizerItem(-1);
+        } else if (e.key === "Enter" && !isTyping) {
+          const { currentItem } = getOrganizerState();
+          if (currentItem && currentItem.target_folder) {
+            e.preventDefault();
+            moveSingleItem(currentItem, currentItem.target_folder, "primary");
+          }
+        }
       }
     });
   }
