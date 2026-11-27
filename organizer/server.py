@@ -1,0 +1,574 @@
+"""Local HTTP companion server for live move, undo, media preview, and rescanning."""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import re
+import shutil
+import threading
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+from .applier import _resolve_collision, _safe_folder_name
+from .classifier import BUCKET_ORDER
+from .config import (
+    CCC_DIR,
+    DEFAULT_HOST,
+    DEFAULT_PORT,
+    MAX_REF_PER_FOLDER,
+    OUTPUT_DIR,
+    PICTURES_DIR,
+    THUMBS_DIR,
+    WEB_DIR,
+    win_long_path,
+)
+
+_RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
+
+
+@dataclass
+class AppState:
+    ccc_dir: Path = CCC_DIR
+    pictures_dir: Path = PICTURES_DIR
+    output_dir: Path = OUTPUT_DIR
+    thumbs_dir: Path = THUMBS_DIR
+    web_dir: Path = WEB_DIR
+    host: str = DEFAULT_HOST
+    port: int = DEFAULT_PORT
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    @property
+    def plan_path(self) -> Path:
+        return self.output_dir / "plan.json"
+
+    @property
+    def undo_path(self) -> Path:
+        return self.output_dir / "undo_live.json"
+
+    @property
+    def dismissed_path(self) -> Path:
+        return self.output_dir / "dismissed.json"
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    tmp.replace(path)
+
+
+def _read_json(path: Path, default: Any) -> Any:
+    if not path.exists():
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def _live_folders(pictures_dir: Path) -> list[str]:
+    if not pictures_dir.exists():
+        return []
+    return sorted(
+        (p.name for p in pictures_dir.iterdir() if p.is_dir()),
+        key=lambda s: s.lower(),
+    )
+
+
+def _recompute_summary(items: list[dict[str, Any]], existing_folders: list[str]) -> dict[str, Any]:
+    counts = {b: 0 for b in BUCKET_ORDER}
+    existing_set = set(existing_folders)
+    new_folders: set[str] = set()
+    for it in items:
+        b = it.get("bucket", "review_needed")
+        counts[b] = counts.get(b, 0) + 1
+        tf = str(it.get("target_folder", "")).strip()
+        is_new = bool(tf) and tf not in existing_set
+        it["is_new_folder"] = is_new
+        if is_new:
+            new_folders.add(tf)
+    return {
+        "total_files": len(items),
+        "counts": counts,
+        "proposed_new_folders": sorted(new_folders),
+    }
+
+
+def _safe_child_path(base_dir: Path, rel: str) -> Path | None:
+    try:
+        base_resolved = base_dir.resolve()
+        candidate = (base_resolved / rel.lstrip("/\\")).resolve()
+        if candidate == base_resolved or not candidate.is_relative_to(base_resolved):
+            return None
+        return candidate
+    except Exception:
+        return None
+
+
+def _build_live_plan(state: AppState) -> dict[str, Any]:
+    plan = _read_json(
+        state.plan_path,
+        {
+            "generated_at": datetime.now().isoformat(timespec="seconds"),
+            "metadata": {},
+            "summary": {"total_files": 0, "counts": {}, "proposed_new_folders": []},
+            "existing_folders": [],
+            "items": [],
+        },
+    )
+    dismissed = set(_read_json(state.dismissed_path, []))
+    existing = _live_folders(state.pictures_dir)
+
+    live_items: list[dict[str, Any]] = []
+    for it in plan.get("items", []):
+        rel = it.get("rel_path", "")
+        if not rel or rel in dismissed:
+            continue
+        src = _safe_child_path(state.ccc_dir, rel)
+        if src is None or not src.is_file():
+            continue
+        live_items.append(it)
+
+    undo_stack = _read_json(state.undo_path, [])
+    plan["existing_folders"] = existing
+    plan["items"] = live_items
+    plan["summary"] = _recompute_summary(live_items, existing)
+    plan["undo_count"] = len(undo_stack)
+    plan["ccc_dir"] = str(state.ccc_dir)
+    plan["pictures_dir"] = str(state.pictures_dir)
+    return plan
+
+
+def _execute_single_move(
+    state: AppState,
+    plan: dict[str, Any],
+    undo_stack: list[dict[str, Any]],
+    rel_path: str,
+    target_folder: str,
+) -> dict[str, Any]:
+    src = _safe_child_path(state.ccc_dir, rel_path)
+    if src is None or not src.is_file():
+        raise FileNotFoundError(f"Source file not found in CCC: {rel_path}")
+
+    folder_name = _safe_folder_name(target_folder)
+    dest_dir = state.pictures_dir / folder_name
+    created_folder = not dest_dir.exists()
+
+    final_dest, status = _resolve_collision(dest_dir / src.name, src)
+
+    items = plan.get("items", [])
+    item_snapshot = next((it for it in items if it.get("rel_path") == rel_path), None)
+
+    if final_dest is None:
+        # Identical SHA-256 already exists in destination; remove from active queue without deleting source
+        plan["items"] = [it for it in items if it.get("rel_path") != rel_path]
+        dismissed = _read_json(state.dismissed_path, [])
+        if rel_path not in dismissed:
+            dismissed.append(rel_path)
+            _atomic_write_json(state.dismissed_path, dismissed)
+        return {
+            "ok": True,
+            "skipped_identical": True,
+            "rel_path": rel_path,
+            "target_folder": folder_name,
+            "dest": str(dest_dir / src.name),
+            "created_folder": False,
+        }
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    shutil.move(win_long_path(src), win_long_path(final_dest))
+
+    move_id = uuid.uuid4().hex[:12]
+    record = {
+        "id": move_id,
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "rel_path": rel_path,
+        "src": str(src),
+        "dest": str(final_dest),
+        "target_folder": folder_name,
+        "created_folder": created_folder,
+        "item_snapshot": item_snapshot,
+    }
+    undo_stack.append(record)
+    plan["items"] = [it for it in items if it.get("rel_path") != rel_path]
+    if folder_name not in plan.get("existing_folders", []):
+        plan.setdefault("existing_folders", []).append(folder_name)
+
+    return {
+        "ok": True,
+        "id": move_id,
+        "skipped_identical": False,
+        "status": status,
+        "rel_path": rel_path,
+        "target_folder": folder_name,
+        "dest": str(final_dest),
+        "created_folder": created_folder,
+    }
+
+
+def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
+    """Create a request handler bound to `state`."""
+
+    class OrganizerHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_cors_headers(self) -> None:
+            origin = self.headers.get("Origin")
+            self.send_header("Access-Control-Allow-Origin", origin or "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Cache-Control", "no-store")
+
+        def _send_json(self, code: int, payload: Any) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(length)
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+
+        def _serve_file(self, file_path: Path, support_range: bool = False) -> None:
+            if not file_path.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "File not found"})
+                return
+            mime, _ = mimetypes.guess_type(str(file_path))
+            ctype = mime or "application/octet-stream"
+            file_size = file_path.stat().st_size
+
+            range_hdr = self.headers.get("Range") if support_range else None
+            if range_hdr:
+                m = _RANGE_RE.match(range_hdr.strip())
+                if m:
+                    start = int(m.group(1)) if m.group(1) else 0
+                    end = int(m.group(2)) if m.group(2) else file_size - 1
+                    end = min(end, file_size - 1)
+                    if start > end or start >= file_size:
+                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self._send_cors_headers()
+                        self.send_header("Content-Range", f"bytes */{file_size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    chunk_len = end - start + 1
+                    self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                    self.send_header("Content-Length", str(chunk_len))
+                    self.end_headers()
+                    with open(win_long_path(file_path), "rb") as f:
+                        f.seek(start)
+                        remaining = chunk_len
+                        while remaining > 0:
+                            buf = f.read(min(65536, remaining))
+                            if not buf:
+                                break
+                            self.wfile.write(buf)
+                            remaining -= len(buf)
+                    return
+
+            self.send_response(HTTPStatus.OK)
+            self._send_cors_headers()
+            self.send_header("Content-Type", ctype)
+            if support_range:
+                self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(file_size))
+            self.end_headers()
+            with open(win_long_path(file_path), "rb") as f:
+                while buf := f.read(65536):
+                    self.wfile.write(buf)
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self._send_cors_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            if path in {"/", "/index.html"}:
+                self._serve_file(state.web_dir / "index.html")
+                return
+            if path in {"/app.js", "/styles.css"}:
+                self._serve_file(state.web_dir / path.lstrip("/"))
+                return
+            if path.startswith("/thumbs/"):
+                rel = unquote(path[len("/thumbs/") :])
+                target = _safe_child_path(state.thumbs_dir, rel)
+                if target is None:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid thumbnail path"})
+                    return
+                self._serve_file(target)
+                return
+            if path.startswith("/api/media/"):
+                rel = unquote(path[len("/api/media/") :])
+                target = _safe_child_path(state.ccc_dir, rel)
+                if target is None:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid media path"})
+                    return
+                self._serve_file(target, support_range=True)
+                return
+            if path == "/api/status":
+                with state.lock:
+                    plan = _build_live_plan(state)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "ccc_dir": str(state.ccc_dir),
+                            "pictures_dir": str(state.pictures_dir),
+                            "remaining_count": plan["summary"]["total_files"],
+                            "undo_count": plan["undo_count"],
+                            "host": state.host,
+                            "port": state.port,
+                        },
+                    )
+                return
+            if path == "/api/plan":
+                with state.lock:
+                    plan = _build_live_plan(state)
+                    self._send_json(HTTPStatus.OK, plan)
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path
+            try:
+                body = self._read_json_body()
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid JSON: {exc}"})
+                return
+
+            if path == "/api/move":
+                rel_path = str(body.get("rel_path", "")).strip()
+                target_folder = str(body.get("target_folder", "")).strip()
+                if not rel_path or not target_folder:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "rel_path and target_folder required"})
+                    return
+                with state.lock:
+                    try:
+                        plan = _build_live_plan(state)
+                        undo_stack = _read_json(state.undo_path, [])
+                        res = _execute_single_move(state, plan, undo_stack, rel_path, target_folder)
+                        existing = _live_folders(state.pictures_dir)
+                        plan["existing_folders"] = existing
+                        plan["summary"] = _recompute_summary(plan["items"], existing)
+                        _atomic_write_json(state.undo_path, undo_stack)
+                        _atomic_write_json(state.plan_path, plan)
+                        res["undo_count"] = len(undo_stack)
+                        res["summary"] = plan["summary"]
+                        res["existing_folders"] = existing
+                        self._send_json(HTTPStatus.OK, res)
+                    except FileNotFoundError as exc:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/move-batch":
+                moves = body.get("moves", [])
+                if not isinstance(moves, list) or not moves:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "moves list required"})
+                    return
+                with state.lock:
+                    plan = _build_live_plan(state)
+                    undo_stack = _read_json(state.undo_path, [])
+                    moved: list[dict[str, Any]] = []
+                    skipped: list[dict[str, Any]] = []
+                    errors: list[dict[str, Any]] = []
+                    for entry in moves:
+                        rp = str(entry.get("rel_path", "")).strip()
+                        tf = str(entry.get("target_folder", "")).strip()
+                        if not rp or not tf:
+                            errors.append({"rel_path": rp, "error": "missing rel_path or target_folder"})
+                            continue
+                        try:
+                            r = _execute_single_move(state, plan, undo_stack, rp, tf)
+                            if r.get("skipped_identical"):
+                                skipped.append(r)
+                            else:
+                                moved.append(r)
+                        except Exception as exc:
+                            errors.append({"rel_path": rp, "error": str(exc)})
+                    existing = _live_folders(state.pictures_dir)
+                    plan["existing_folders"] = existing
+                    plan["summary"] = _recompute_summary(plan["items"], existing)
+                    _atomic_write_json(state.undo_path, undo_stack)
+                    _atomic_write_json(state.plan_path, plan)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "moved": moved,
+                            "skipped": skipped,
+                            "errors": errors,
+                            "undo_count": len(undo_stack),
+                            "summary": plan["summary"],
+                            "existing_folders": existing,
+                        },
+                    )
+                return
+
+            if path == "/api/undo":
+                req_id = body.get("id")
+                with state.lock:
+                    undo_stack = _read_json(state.undo_path, [])
+                    if not undo_stack:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Nothing to undo"})
+                        return
+                    idx = len(undo_stack) - 1
+                    if req_id:
+                        matches = [i for i, rec in enumerate(undo_stack) if rec.get("id") == req_id]
+                        if not matches:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Move id {req_id} not found"})
+                            return
+                        idx = matches[-1]
+                    rec = undo_stack.pop(idx)
+                    src = Path(rec["src"])
+                    dest = Path(rec["dest"])
+                    if not dest.exists():
+                        _atomic_write_json(state.undo_path, undo_stack)
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Destination missing: {dest}"})
+                        return
+                    src.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(win_long_path(dest), win_long_path(src))
+                    if rec.get("created_folder"):
+                        folder_dir = state.pictures_dir / rec["target_folder"]
+                        try:
+                            if folder_dir.exists() and not any(folder_dir.iterdir()):
+                                folder_dir.rmdir()
+                        except OSError:
+                            pass
+
+                    plan = _build_live_plan(state)
+                    snap = rec.get("item_snapshot")
+                    if snap and not any(it.get("rel_path") == snap.get("rel_path") for it in plan["items"]):
+                        plan["items"].insert(0, snap)
+                    existing = _live_folders(state.pictures_dir)
+                    plan["existing_folders"] = existing
+                    plan["summary"] = _recompute_summary(plan["items"], existing)
+                    _atomic_write_json(state.undo_path, undo_stack)
+                    _atomic_write_json(state.plan_path, plan)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "restored": snap,
+                            "rel_path": rec["rel_path"],
+                            "undo_count": len(undo_stack),
+                            "summary": plan["summary"],
+                            "existing_folders": existing,
+                        },
+                    )
+                return
+
+            if path == "/api/dismiss":
+                rel_path = str(body.get("rel_path", "")).strip()
+                if not rel_path:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "rel_path required"})
+                    return
+                with state.lock:
+                    dismissed = _read_json(state.dismissed_path, [])
+                    if rel_path not in dismissed:
+                        dismissed.append(rel_path)
+                        _atomic_write_json(state.dismissed_path, dismissed)
+                    plan = _build_live_plan(state)
+                    _atomic_write_json(state.plan_path, plan)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "rel_path": rel_path,
+                            "summary": plan["summary"],
+                        },
+                    )
+                return
+
+            if path == "/api/rescan":
+                with state.lock:
+                    try:
+                        from .cli import run_scan
+
+                        run_scan(
+                            pictures_dir=state.pictures_dir,
+                            ccc_dir=state.ccc_dir,
+                            max_ref_per_folder=MAX_REF_PER_FOLDER,
+                            limit=None,
+                        )
+                        plan = _build_live_plan(state)
+                        self._send_json(HTTPStatus.OK, {"ok": True, "summary": plan["summary"]})
+                    except Exception as exc:
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
+
+    return OrganizerHandler
+
+
+def create_server(state: AppState) -> ThreadingHTTPServer:
+    """Create the `ThreadingHTTPServer` instance bound to `state.host` and `state.port`."""
+    return ThreadingHTTPServer((state.host, state.port), make_handler(state))
+
+
+def run_server(
+    pictures_dir: Path = PICTURES_DIR,
+    ccc_dir: Path = CCC_DIR,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    open_browser: bool = False,
+) -> None:
+    """Start the local companion HTTP server and block until interrupted."""
+    state = AppState(
+        ccc_dir=ccc_dir,
+        pictures_dir=pictures_dir,
+        output_dir=OUTPUT_DIR,
+        thumbs_dir=THUMBS_DIR,
+        web_dir=WEB_DIR,
+        host=host,
+        port=port,
+    )
+    server = create_server(state)
+    url = f"http://{host}:{port}"
+    print(f"Organizer companion server running at {url}")
+    print(f"  CCC     : {ccc_dir}")
+    print(f"  Pictures: {pictures_dir}")
+    if open_browser:
+        import webbrowser
+
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down companion server...")
+    finally:
+        server.server_close()

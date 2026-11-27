@@ -1,0 +1,11 @@
+.venv
+cache
+output
+organizer
+tests
+scripts
+pyproject.toml
+uv.lock
+*.py
+__pycache__
+.git

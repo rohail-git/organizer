@@ -1,0 +1,14 @@
+.venv/
+cache/
+output/
+.vercel/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.onnx
+*.npz
+.env
+.env.*
+Thumbs.db
+.DS_Store

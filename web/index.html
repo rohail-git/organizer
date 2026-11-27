@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Character Sort App — Local AI Media Organizer</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="title-row">
+      <div class="brand">
+        <h1>Character Sort App</h1>
+        <div class="meta" id="subtitleMeta">Connecting to local companion...</div>
+      </div>
+
+      <div class="connection-bar">
+        <span class="status-pill offline" id="statusPill">
+          <span class="dot"></span>
+          <span id="statusText">Checking companion...</span>
+        </span>
+        <input
+          type="url"
+          id="companionUrlInput"
+          class="url-input"
+          placeholder="http://127.0.0.1:8765"
+          aria-label="Local companion URL"
+        />
+        <button class="btn" id="reconnectBtn" type="button">Reconnect</button>
+      </div>
+
+      <div class="header-actions">
+        <button class="btn" id="undoBtn" type="button" disabled>Undo Last Move (0)</button>
+        <button class="btn" id="rescanBtn" type="button">Rescan CCC</button>
+        <button class="btn warn" id="moveVisibleBtn" type="button">Move All Visible</button>
+      </div>
+    </div>
+
+    <div class="kpis" id="kpiBar">
+      <div class="kpi"><b id="kpiTotal">0</b>Remaining</div>
+      <div class="kpi"><b id="kpiAuto">0</b>Auto Existing</div>
+      <div class="kpi"><b id="kpiNew">0</b>New Folders</div>
+      <div class="kpi"><b id="kpiReview">0</b>Review Needed</div>
+      <div class="kpi"><b id="kpiKeep">0</b>Non-Female / Keep</div>
+      <div class="kpi"><b id="kpiDup">0</b>Duplicates</div>
+    </div>
+
+    <div class="controls">
+      <div class="tabs" id="tabsBar">
+        <button class="tab active" data-bucket="all" type="button">All (<span data-count="all">0</span>)</button>
+        <button class="tab" data-bucket="auto_existing" type="button">Auto Existing (<span data-count="auto_existing">0</span>)</button>
+        <button class="tab" data-bucket="propose_new_folder" type="button">New Folders (<span data-count="propose_new_folder">0</span>)</button>
+        <button class="tab" data-bucket="review_needed" type="button">Review Needed (<span data-count="review_needed">0</span>)</button>
+        <button class="tab" data-bucket="non_female_or_unidentified" type="button">Keep / Non-Female (<span data-count="non_female_or_unidentified">0</span>)</button>
+        <button class="tab" data-bucket="duplicates" type="button">Duplicates (<span data-count="duplicates">0</span>)</button>
+      </div>
+      <input
+        type="search"
+        id="searchBox"
+        placeholder="Filter by filename, character, suggested folder..."
+      />
+    </div>
+  </header>
+
+  <section class="offline-banner hidden" id="offlineBanner">
+    <div>
+      <strong>Local Companion Offline</strong> — Start the companion on your PC to browse real thumbnails and move files locally:
+      <code>uv run python -m organizer.cli serve</code>
+      <span class="muted">(All files stay 100% on your machine.)</span>
+    </div>
+    <button class="btn primary" id="demoBtn" type="button">Load Demo Data</button>
+  </section>
+
+  <datalist id="existing-folders"></datalist>
+
+  <main>
+    <div class="grid" id="grid"></div>
+    <div class="empty-state hidden" id="emptyState">
+      No items match the current filter.
+    </div>
+    <div class="load-more-wrap hidden" id="loadMoreWrap">
+      <button class="btn" id="loadMoreBtn" type="button">Show More</button>
+    </div>
+  </main>
+
+  <div class="modal hidden" id="lightboxModal" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" id="modalBackdrop"></div>
+    <div class="modal-dialog">
+      <div class="modal-head">
+        <span class="modal-title" id="modalTitle">Preview</span>
+        <button class="btn" id="modalCloseBtn" type="button">Close (Esc)</button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
