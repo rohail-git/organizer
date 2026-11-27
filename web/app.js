@@ -4,7 +4,8 @@
 
   const isLocalOrigin =
     window.location.hostname === "127.0.0.1" ||
-    window.location.hostname === "localhost";
+    window.location.hostname === "localhost" ||
+    window.location.protocol === "http:";
 
   let apiBase = isLocalOrigin
     ? ""
@@ -17,11 +18,19 @@
     existing_folders: [],
     items: [],
     undo_count: 0,
+    ccc_dir: "",
+    pictures_dir: "",
   };
   let demoUndoStack = [];
   let activeBucket = "all";
   let searchText = "";
   let visibleLimit = PAGE_SIZE;
+
+  // Folder browser state inside Scan Modal
+  let browserTargetInput = null;
+  let browserCurrentPath = "";
+  let browserParentPath = "";
+  let scanPollTimer = null;
 
   const el = (id) => document.getElementById(id);
 
@@ -44,6 +53,8 @@
         wd14_provider: "Demo Mode",
         siglip_provider: "Demo Mode",
       },
+      ccc_dir: "Demo Source Folder",
+      pictures_dir: "Demo Library",
       existing_folders: [
         "Raven DC",
         "Chun-Li Street Fighter",
@@ -118,7 +129,7 @@
       return found ? found.thumb_rel : "";
     }
     const encoded = relPath
-      .split("/")
+      .split(/[\\/]/)
       .map((seg) => encodeURIComponent(seg))
       .join("/");
     return `${apiBase}/api/media/${encoded}`;
@@ -295,6 +306,207 @@
     el("modalBody").innerHTML = "";
   }
 
+  // --- Scan Folder Modal & Directory Browser ---
+  function openScanModal() {
+    if (demoMode) {
+      showToast("Scanning folders requires a connected local companion server.", {
+        error: true,
+      });
+      return;
+    }
+    el("scanSourceInput").value =
+      plan.ccc_dir || (plan.metadata && plan.metadata.ccc_dir) || "";
+    el("scanPicturesInput").value =
+      plan.pictures_dir || (plan.metadata && plan.metadata.pictures_dir) || "";
+    el("folderBrowser").classList.add("hidden");
+    el("scanModal").classList.remove("hidden");
+    pollScanStatusOnce();
+  }
+
+  function closeScanModal() {
+    el("scanModal").classList.add("hidden");
+  }
+
+  async function browsePath(path) {
+    try {
+      const url = `${apiBase}/api/browse?path=${encodeURIComponent(path || "")}`;
+      const res = await fetch(url, { cache: "no-store" });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      browserCurrentPath = data.path || "";
+      browserParentPath = data.parent || "";
+      el("browserPathLabel").textContent =
+        browserCurrentPath || "Drives & Shortcuts";
+      el("browserUpBtn").disabled = !browserCurrentPath;
+      el("browserUseBtn").disabled = !browserCurrentPath;
+
+      const badge = el("browserMediaBadge");
+      if (browserCurrentPath) {
+        badge.textContent = `${data.media_count || 0} media files`;
+        badge.classList.remove("hidden");
+      } else {
+        badge.classList.add("hidden");
+      }
+
+      const list = el("browserList");
+      list.innerHTML = "";
+
+      if (data.shortcuts && data.shortcuts.length) {
+        const lbl = document.createElement("div");
+        lbl.className = "browser-section-label";
+        lbl.textContent = "Quick Shortcuts";
+        list.appendChild(lbl);
+        for (const sc of data.shortcuts) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "browser-item";
+          btn.textContent = `★ ${sc.name} — ${sc.path}`;
+          btn.addEventListener("click", () => browsePath(sc.path));
+          list.appendChild(btn);
+        }
+      }
+
+      if (data.dirs && data.dirs.length) {
+        const lbl = document.createElement("div");
+        lbl.className = "browser-section-label";
+        lbl.textContent = browserCurrentPath ? "Subfolders" : "Drives";
+        list.appendChild(lbl);
+        for (const d of data.dirs) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "browser-item";
+          btn.textContent = `📁 ${d.name}`;
+          btn.addEventListener("click", () => browsePath(d.path));
+          list.appendChild(btn);
+        }
+      } else if (!data.shortcuts || !data.shortcuts.length) {
+        const empty = document.createElement("div");
+        empty.className = "browser-section-label";
+        empty.textContent = "No subfolders here";
+        list.appendChild(empty);
+      }
+    } catch (err) {
+      showToast(`Browse failed: ${err.message}`, { error: true });
+    }
+  }
+
+  function openFolderBrowser(targetInput) {
+    browserTargetInput = targetInput;
+    el("folderBrowser").classList.remove("hidden");
+    const seed = targetInput.value.trim();
+    browsePath(seed);
+  }
+
+  function renderScanState(st) {
+    const wrap = el("scanProgressWrap");
+    const btn = el("startScanBtn");
+    if (!st || st.stage === "idle") {
+      wrap.classList.add("hidden");
+      btn.disabled = false;
+      btn.textContent = "Start Scan";
+      return;
+    }
+
+    wrap.classList.remove("hidden");
+    el("scanStageText").textContent = st.message || st.stage;
+    const pct =
+      st.total > 0
+        ? Math.min(100, Math.round((st.current / st.total) * 100))
+        : st.stage === "done"
+        ? 100
+        : 15;
+    el("scanPctText").textContent = st.total > 0 ? `${pct}%` : st.stage;
+    el("scanProgressFill").style.width = `${pct}%`;
+
+    if (st.running) {
+      btn.disabled = true;
+      btn.textContent = "Scanning...";
+      el("scanBtn").textContent =
+        st.total > 0 ? `Scanning (${st.current}/${st.total})...` : "Scanning...";
+    } else {
+      btn.disabled = false;
+      btn.textContent = "Start Scan";
+      el("scanBtn").textContent = "Scan Folder...";
+    }
+  }
+
+  async function pollScanStatusOnce() {
+    try {
+      const res = await fetch(`${apiBase}/api/scan-status`, {
+        cache: "no-store",
+      });
+      if (!res.ok) return null;
+      const st = await res.json();
+      renderScanState(st);
+      if (st.running && !scanPollTimer) {
+        startScanPolling();
+      }
+      return st;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function startScanPolling() {
+    if (scanPollTimer) clearInterval(scanPollTimer);
+    scanPollTimer = setInterval(async () => {
+      try {
+        const res = await fetch(`${apiBase}/api/scan-status`, {
+          cache: "no-store",
+        });
+        if (!res.ok) return;
+        const st = await res.json();
+        renderScanState(st);
+        if (!st.running) {
+          clearInterval(scanPollTimer);
+          scanPollTimer = null;
+          if (st.stage === "done") {
+            await loadPlanFromServer();
+            showToast(st.message || "Scan complete.");
+          } else if (st.stage === "error") {
+            showToast(st.error || "Scan failed.", { error: true });
+          }
+        }
+      } catch (_err) {
+        // Keep polling transiently
+      }
+    }, 1000);
+  }
+
+  async function handleStartScan() {
+    const source_dir = el("scanSourceInput").value.trim();
+    const pictures_dir = el("scanPicturesInput").value.trim();
+    if (!source_dir || !pictures_dir) {
+      showToast("Both source folder and destination library are required.", {
+        error: true,
+      });
+      return;
+    }
+    el("startScanBtn").disabled = true;
+    el("startScanBtn").textContent = "Starting...";
+    try {
+      const res = await fetch(`${apiBase}/api/scan`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source_dir, pictures_dir }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      renderScanState(data.scan_state);
+      startScanPolling();
+      showToast(`Started scanning ${source_dir}`);
+    } catch (err) {
+      el("startScanBtn").disabled = false;
+      el("startScanBtn").textContent = "Start Scan";
+      showToast(`Could not start scan: ${err.message}`, { error: true });
+    }
+  }
+
+  // --- Move, Skip, Undo, Batch ---
   async function handleMove(item, card, targetFolder, moveBtn) {
     const dest = String(targetFolder || "").trim();
     if (!dest) {
@@ -481,34 +693,6 @@
     }
   }
 
-  async function handleRescan() {
-    if (demoMode) {
-      showToast("Rescan requires the local companion server.", { error: true });
-      return;
-    }
-    const btn = el("rescanBtn");
-    btn.disabled = true;
-    btn.textContent = "Rescanning...";
-    try {
-      const res = await fetch(`${apiBase}/api/rescan`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: "{}",
-      });
-      const data = await res.json();
-      if (!res.ok || !data.ok) {
-        throw new Error(data.error || `HTTP ${res.status}`);
-      }
-      await loadPlanFromServer();
-      showToast("Rescan complete.");
-    } catch (err) {
-      showToast(`Rescan failed: ${err.message}`, { error: true });
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "Rescan CCC";
-    }
-  }
-
   function renderGrid() {
     const grid = el("grid");
     const items = filteredItems();
@@ -626,13 +810,15 @@
       const data = await res.json();
       plan = data;
       const meta = plan.metadata || {};
+      const srcLabel = plan.ccc_dir || meta.ccc_dir || "";
+      const libLabel = plan.pictures_dir || meta.pictures_dir || "";
       el("subtitleMeta").textContent =
-        `WD14: ${meta.wd14_provider || "ready"} | SigLIP2: ${meta.siglip_provider || "ready"} | ` +
-        `Folders: ${(plan.existing_folders || []).length}`;
+        `Source: ${srcLabel} → Library: ${libLabel} (${(plan.existing_folders || []).length} folders)`;
       setStatus("online", `Connected (${apiBase || window.location.origin})`);
       populateDatalist();
       updateHeaderCounts();
       renderGrid();
+      pollScanStatusOnce();
     } catch (_err) {
       setStatus("offline", "Companion Offline");
       el("subtitleMeta").textContent =
@@ -666,8 +852,29 @@
     });
 
     el("undoBtn").addEventListener("click", () => handleUndo(null));
-    el("rescanBtn").addEventListener("click", handleRescan);
+    el("scanBtn").addEventListener("click", openScanModal);
     el("moveVisibleBtn").addEventListener("click", handleBatchMoveVisible);
+
+    // Scan Modal events
+    el("scanCloseBtn").addEventListener("click", closeScanModal);
+    el("scanBackdrop").addEventListener("click", closeScanModal);
+    el("browseSourceBtn").addEventListener("click", () =>
+      openFolderBrowser(el("scanSourceInput"))
+    );
+    el("browsePicturesBtn").addEventListener("click", () =>
+      openFolderBrowser(el("scanPicturesInput"))
+    );
+    el("browserDrivesBtn").addEventListener("click", () => browsePath(""));
+    el("browserUpBtn").addEventListener("click", () =>
+      browsePath(browserParentPath)
+    );
+    el("browserUseBtn").addEventListener("click", () => {
+      if (browserTargetInput && browserCurrentPath) {
+        browserTargetInput.value = browserCurrentPath;
+      }
+      el("folderBrowser").classList.add("hidden");
+    });
+    el("startScanBtn").addEventListener("click", handleStartScan);
 
     document.querySelectorAll(".tab").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -693,7 +900,10 @@
     el("modalCloseBtn").addEventListener("click", closeLightbox);
     el("modalBackdrop").addEventListener("click", closeLightbox);
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") closeLightbox();
+      if (e.key === "Escape") {
+        closeLightbox();
+        closeScanModal();
+      }
     });
   }
 

@@ -16,10 +16,27 @@ A 100% local, privacy-first AI media organizer that identifies characters in uns
   - **Exact SHA-256 Deduplication:** Detects files already present in your destination library as well as internal duplicates.
   - **Video & GIF Support:** Samples frames via PyAV (`av`) without requiring a separate system `ffmpeg` install.
 - **Interactive Web App (`web/` + `organizer serve`):**
+  - **Scan Any Folder (`Scan Folder...`):** Built-in directory browser lets you pick any source folder and destination character library, then start a dry-run AI scan with live progress updates.
   - **Suggestion Chips + Custom Folder Autocomplete:** Pre-fills the best suggested folder, lets you click alternate candidates, or type any existing/new folder name.
   - **Live Move & Card Removal:** Clicking **Move** (or pressing `Enter`) moves the file on disk immediately, removes the card from the UI, updates all bucket counts, and shows a toast with a one-click **Undo** button.
   - **Batch Move, Skip & Lightbox Preview:** Click any thumbnail to inspect full-resolution images or play `.mp4`/`.webm` videos inline.
   - **Vercel + Local Companion Architecture:** Open the app directly at `http://127.0.0.1:8765` or from the hosted **Vercel** frontend, which talks directly to your local companion server (`http://127.0.0.1:8765`) with CORS & Private Network Access headers. No personal images, thumbnails, or folder names are ever uploaded to the cloud.
+
+---
+
+## Using on Android
+
+1. **Control & Sort Your PC Library from Android (same Wi-Fi or Tailscale):**
+   - Start the companion server on your PC bound to your LAN interface:
+     ```powershell
+     uv run python -m organizer.cli serve --host 0.0.0.0 --port 8765
+     ```
+   - The terminal prints `LAN / Android URL : http://<PC-LAN-IP>:8765`.
+   - Open `http://<PC-LAN-IP>:8765` in Android Chrome (using `http://` avoids HTTPS→HTTP Mixed Content blocking when connecting to a LAN IP from the `https://` Vercel URL; if using Tailscale HTTPS, the Vercel URL works directly too).
+   - Tap Chrome's menu → **Add to Home screen** to install it as a standalone mobile PWA.
+   - You can browse PC folders, trigger scans, preview thumbnails/videos, and tap **Move** or **Undo** right from your phone.
+2. **Standalone Phone-Only Limitation:**
+   - Mobile browsers cannot run 1.5 GB ONNX models in-tab or move files inside Android's local storage. To sort photos stored directly on your phone, sync/copy them to a folder on your PC first and select that folder in **Scan Folder...**.
 
 ---
 
@@ -56,7 +73,7 @@ This starts the local companion server at `http://127.0.0.1:8765` and opens the 
 | Command | Description |
 | --- | --- |
 | `uv run python -m organizer.cli scan` | Run dedup, WD14, SigLIP2 reference indexing, and build `output/plan.json` (dry-run). |
-| `uv run python -m organizer.cli serve [--open]` | Start the local HTTP companion server on `127.0.0.1:8765` for live Move & Undo. |
+| `uv run python -m organizer.cli serve [--host 0.0.0.0] [--open]` | Start the local HTTP companion server (`127.0.0.1:8765` by default; pass `--host 0.0.0.0` for Android LAN access). |
 | `uv run python -m organizer.cli apply --plan output/plan.json [--execute]` | CLI batch apply (`--execute` actually moves files and writes an undo log). |
 | `uv run python -m organizer.cli undo --log output/undo_<ts>.json [--execute]` | Reverse a CLI batch apply run. |
 
@@ -85,12 +102,14 @@ organizer/
     siglip.py       # SigLIP2 vision embedder and reference index
     classifier.py   # Multi-signal classification fusion and plan export
     applier.py      # Safe collision-aware file mover and CLI undo
-    server.py       # Local HTTP companion API (/api/plan, /api/move, /api/undo, ...)
+    server.py       # Local HTTP companion API (/api/plan, /api/browse, /api/scan, /api/move, /api/undo)
     cli.py          # CLI entrypoint (scan, serve, apply, undo)
   web/
     index.html      # Unified web app (served by both Vercel and `organizer serve`)
-    styles.css      # Dark-mode responsive UI styles
-    app.js          # Companion client, demo mode, live Move/Undo, lightbox
+    styles.css      # Dark-mode & mobile-responsive UI styles
+    app.js          # Companion client, folder picker, scan progress, live Move/Undo
+    manifest.json   # Android PWA manifest
+    icon.svg        # PWA app icon
   tests/
     test_server.py  # Isolated temporary-directory integration tests for companion API
   scripts/

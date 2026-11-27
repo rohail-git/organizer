@@ -3,7 +3,10 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#0d1017" />
   <title>Character Sort App — Local AI Media Organizer</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -31,7 +34,7 @@
 
       <div class="header-actions">
         <button class="btn" id="undoBtn" type="button" disabled>Undo Last Move (0)</button>
-        <button class="btn" id="rescanBtn" type="button">Rescan CCC</button>
+        <button class="btn accent" id="scanBtn" type="button">Scan Folder...</button>
         <button class="btn warn" id="moveVisibleBtn" type="button">Move All Visible</button>
       </div>
     </div>
@@ -64,9 +67,9 @@
 
   <section class="offline-banner hidden" id="offlineBanner">
     <div>
-      <strong>Local Companion Offline</strong> — Start the companion on your PC to browse real thumbnails and move files locally:
+      <strong>Local Companion Offline</strong> — Start the companion on your PC to browse folders, scan, and move files locally:
       <code>uv run python -m organizer.cli serve</code>
-      <span class="muted">(All files stay 100% on your machine.)</span>
+      <span class="muted">(On Android over Wi-Fi, run with <code>--host 0.0.0.0</code> and open <code>http://&lt;PC-LAN-IP&gt;:8765</code>.)</span>
     </div>
     <button class="btn primary" id="demoBtn" type="button">Load Demo Data</button>
   </section>
@@ -91,6 +94,63 @@
         <button class="btn" id="modalCloseBtn" type="button">Close (Esc)</button>
       </div>
       <div class="modal-body" id="modalBody"></div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="scanModal" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" id="scanBackdrop"></div>
+    <div class="modal-dialog scan-dialog">
+      <div class="modal-head">
+        <span class="modal-title">Scan a Folder for Female Characters</span>
+        <button class="btn" id="scanCloseBtn" type="button">Close (Esc)</button>
+      </div>
+      <div class="scan-body">
+        <div class="field-group">
+          <label for="scanSourceInput">Source Folder to Scan (unsorted images/videos)</label>
+          <div class="path-row">
+            <input type="text" id="scanSourceInput" class="path-input" placeholder="e.g. C:\Backups\Downloads\CCC" />
+            <button class="btn" id="browseSourceBtn" type="button">Browse</button>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="scanPicturesInput">Destination Character Library (target folders)</label>
+          <div class="path-row">
+            <input type="text" id="scanPicturesInput" class="path-input" placeholder="e.g. C:\Backups\Pictures" />
+            <button class="btn" id="browsePicturesBtn" type="button">Browse</button>
+          </div>
+        </div>
+
+        <div class="browser-panel hidden" id="folderBrowser">
+          <div class="browser-head">
+            <div class="browser-nav">
+              <button class="btn" id="browserDrivesBtn" type="button">Drives</button>
+              <button class="btn" id="browserUpBtn" type="button">Up (..)</button>
+              <span class="browser-path" id="browserPathLabel">Drives & Shortcuts</span>
+            </div>
+            <div class="browser-actions">
+              <span class="media-badge hidden" id="browserMediaBadge">0 media files</span>
+              <button class="btn primary" id="browserUseBtn" type="button">Use This Folder</button>
+            </div>
+          </div>
+          <div class="browser-list" id="browserList"></div>
+        </div>
+
+        <div class="scan-progress hidden" id="scanProgressWrap">
+          <div class="progress-meta">
+            <span id="scanStageText">Starting...</span>
+            <span id="scanPctText">0%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="scanProgressFill"></div>
+          </div>
+        </div>
+
+        <div class="scan-footer">
+          <span class="muted">Dry-run scan only — zero files are moved automatically.</span>
+          <button class="btn primary" id="startScanBtn" type="button">Start Scan</button>
+        </div>
+      </div>
     </div>
   </div>
 

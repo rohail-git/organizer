@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from tqdm import tqdm
@@ -40,7 +40,17 @@ def run_scan(
     ccc_dir: Path,
     max_ref_per_folder: int,
     limit: int | None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    output_dir: Path = OUTPUT_DIR,
 ) -> None:
+    def report(stage: str, current: int, total: int, message: str) -> None:
+        if progress_cb is not None:
+            progress_cb({"stage": stage, "current": current, "total": total, "message": message})
+
+    thumbs_dir = output_dir / "thumbs"
+    is_default_ccc = ccc_dir.resolve() == CCC_DIR.resolve()
+
+    report("taxonomy", 0, 0, f"Scanning folders in {pictures_dir}...")
     print(f"Scanning taxonomy in {pictures_dir}...")
     taxonomy = FolderTaxonomy.from_pictures_dir(pictures_dir)
     print(
@@ -48,11 +58,12 @@ def run_scan(
         f"({len(taxonomy.character_folders)} character folders indexed for SigLIP2)."
     )
 
+    report("dedup", 0, 0, f"Checking duplicates between {ccc_dir.name} and {pictures_dir.name}...")
     print(f"Checking exact SHA-256 duplicates between {ccc_dir} and {pictures_dir}...")
     dup_info = find_duplicates(ccc_dir=ccc_dir, pictures_dir=pictures_dir)
     print(
         f"Duplicates: {len(dup_info['in_pictures'])} already in Pictures, "
-        f"{len(dup_info['in_ccc'])} internal duplicates in CCC."
+        f"{len(dup_info['in_ccc'])} internal duplicates in {ccc_dir.name}."
     )
 
     ccc_files = sorted(
@@ -63,6 +74,7 @@ def run_scan(
         ccc_files = ccc_files[:limit]
         print(f"Smoke-test limit active: processing first {len(ccc_files)} files.")
 
+    report("models", 0, len(ccc_files), "Loading WD14 & SigLIP2 models...")
     print("Loading WD14 Tagger...")
     wd14 = WD14Tagger()
     print(f"WD14 active provider: {wd14.provider}")
@@ -71,6 +83,7 @@ def run_scan(
     siglip = SigLIP2Embedder()
     print(f"SigLIP2 active provider: {siglip.provider}")
 
+    report("indexing", 0, len(ccc_files), "Loading or updating SigLIP2 reference index...")
     ref_index = PicturesReferenceIndex.build_or_load(
         pictures_dir=pictures_dir,
         taxonomy=taxonomy,
@@ -86,22 +99,28 @@ def run_scan(
     ccc_siglip_records: list[dict[str, Any]] = []
     ccc_siglip_vecs: list[np.ndarray] = []
     ccc_siglip_map: dict[str, np.ndarray] = {}
-    for rel, (sz, mt, vec) in siglip_cache.items():
-        ccc_siglip_records.append({"rel_path": rel, "size": sz, "mtime_ns": mt})
+    for cache_k, (sz, mt, vec) in siglip_cache.items():
+        ccc_siglip_records.append({"rel_path": cache_k, "size": sz, "mtime_ns": mt})
         ccc_siglip_vecs.append(vec)
-        ccc_siglip_map[rel] = vec
+        ccc_siglip_map[cache_k] = vec
 
     items: list[PlanItem] = []
     new_wd14_since_save = 0
     new_sig_since_save = 0
+    total_files = len(ccc_files)
 
-    for p in tqdm(ccc_files, desc="Analyzing CCC", unit="file"):
+    for idx_file, p in enumerate(tqdm(ccc_files, desc=f"Analyzing {ccc_dir.name}", unit="file"), start=1):
         rel = str(p.relative_to(ccc_dir))
+        full_key = str(p.resolve())
         st = p.stat()
-        rel_hash = hashlib.md5(rel.encode("utf-8")).hexdigest()[:12]
+        thumb_seed = rel if is_default_ccc else full_key
+        rel_hash = hashlib.md5(thumb_seed.encode("utf-8")).hexdigest()[:12]
         thumb_name = f"{rel_hash}_{p.stem[:32]}.jpg".replace(" ", "_")
-        thumb_abs = THUMBS_DIR / thumb_name
+        thumb_abs = thumbs_dir / thumb_name
         thumb_rel = f"thumbs/{thumb_name}"
+
+        if idx_file == 1 or idx_file % 5 == 0 or idx_file == total_files:
+            report("analyzing", idx_file, total_files, f"Analyzing {idx_file}/{total_files}: {p.name}")
 
         is_dup = rel in dup_info["in_pictures"] or rel in dup_info["in_ccc"]
         if is_dup:
@@ -120,10 +139,11 @@ def run_scan(
             )
             continue
 
-        cached_wd = wd14_cache.get(rel)
+        cached_wd = wd14_cache.get(full_key) or (wd14_cache.get(rel) if is_default_ccc else None)
         need_wd = not (cached_wd and cached_wd.get("size") == st.st_size and cached_wd.get("mtime_ns") == st.st_mtime_ns)
 
-        cached_sig = siglip_cache.get(rel)
+        sig_lookup_key = full_key if (full_key in siglip_cache or not is_default_ccc) else rel
+        cached_sig = siglip_cache.get(sig_lookup_key)
         need_sig = not (cached_sig and cached_sig[0] == st.st_size and cached_sig[1] == st.st_mtime_ns)
 
         frames = None
@@ -134,34 +154,36 @@ def run_scan(
 
         if need_wd:
             res = wd14.predict_frames(frames or [])
-            wd14_cache[rel] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "result": res}
+            wd14_cache[full_key] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "result": res}
+            wd_res = res
             new_wd14_since_save += 1
             if new_wd14_since_save >= 100:
                 save_wd14_cache(wd14_cache)
                 new_wd14_since_save = 0
-        wd_res = wd14_cache[rel]["result"]
+        else:
+            wd_res = cached_wd["result"]
 
         if need_sig:
             vec = siglip.embed_frames_single(frames or [])
             if vec is not None:
-                ccc_siglip_map[rel] = vec
-                # Update or append record
+                ccc_siglip_map[full_key] = vec
+                sig_lookup_key = full_key
                 updated = False
                 for idx, rec in enumerate(ccc_siglip_records):
-                    if rec["rel_path"] == rel:
-                        ccc_siglip_records[idx] = {"rel_path": rel, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+                    if rec["rel_path"] == full_key:
+                        ccc_siglip_records[idx] = {"rel_path": full_key, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
                         ccc_siglip_vecs[idx] = vec
                         updated = True
                         break
                 if not updated:
-                    ccc_siglip_records.append({"rel_path": rel, "size": st.st_size, "mtime_ns": st.st_mtime_ns})
+                    ccc_siglip_records.append({"rel_path": full_key, "size": st.st_size, "mtime_ns": st.st_mtime_ns})
                     ccc_siglip_vecs.append(vec)
                 new_sig_since_save += 1
                 if new_sig_since_save >= 100:
                     save_ccc_siglip_cache(ccc_siglip_records, ccc_siglip_vecs)
                     new_sig_since_save = 0
 
-        sig_vec = ccc_siglip_map.get(rel)
+        sig_vec = ccc_siglip_map.get(sig_lookup_key)
         sig_top, sig_margin = ref_index.query(sig_vec, top_k=5)
 
         items.append(
@@ -182,8 +204,9 @@ def run_scan(
     if new_sig_since_save > 0:
         save_ccc_siglip_cache(ccc_siglip_records, ccc_siglip_vecs)
 
-    plan_path = OUTPUT_DIR / "plan.json"
-    html_path = OUTPUT_DIR / "review.html"
+    report("saving", total_files, total_files, "Saving plan and generating gallery...")
+    plan_path = output_dir / "plan.json"
+    html_path = output_dir / "review.html"
     payload = save_plan_json(
         items=items,
         taxonomy=taxonomy,
@@ -198,6 +221,7 @@ def run_scan(
         },
     )
     generate_review_html(payload, html_path)
+    report("done", total_files, total_files, f"Scan complete ({total_files} files).")
 
     counts = payload["summary"]["counts"]
     print("\n=== DRY-RUN SCAN COMPLETE (NO FILES MOVED) ===")

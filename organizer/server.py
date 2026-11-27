@@ -1,11 +1,13 @@
-"""Local HTTP companion server for live move, undo, media preview, and rescanning."""
+"""Local HTTP companion server for live move, undo, folder browsing, scanning, and media preview."""
 
 from __future__ import annotations
 
 import json
 import mimetypes
+import os
 import re
 import shutil
+import socket
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -14,7 +16,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .applier import _resolve_collision, _safe_folder_name
 from .classifier import BUCKET_ORDER
@@ -23,6 +25,7 @@ from .config import (
     DEFAULT_HOST,
     DEFAULT_PORT,
     MAX_REF_PER_FOLDER,
+    MEDIA_EXTS,
     OUTPUT_DIR,
     PICTURES_DIR,
     THUMBS_DIR,
@@ -43,6 +46,22 @@ class AppState:
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
     lock: threading.Lock = field(default_factory=threading.Lock)
+    scan_lock: threading.Lock = field(default_factory=threading.Lock)
+    scan_state: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.scan_state:
+            self.scan_state = {
+                "running": False,
+                "stage": "idle",
+                "current": 0,
+                "total": 0,
+                "message": "",
+                "error": None,
+                "source_dir": str(self.ccc_dir),
+                "pictures_dir": str(self.pictures_dir),
+                "finished_at": None,
+            }
 
     @property
     def plan_path(self) -> Path:
@@ -55,6 +74,10 @@ class AppState:
     @property
     def dismissed_path(self) -> Path:
         return self.output_dir / "dismissed.json"
+
+    @property
+    def server_state_path(self) -> Path:
+        return self.output_dir / "server_state.json"
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
@@ -114,6 +137,80 @@ def _safe_child_path(base_dir: Path, rel: str) -> Path | None:
         return None
 
 
+def _browse_directory(state: AppState, raw_path: str) -> dict[str, Any]:
+    raw_path = raw_path.strip()
+    if not raw_path:
+        if os.name == "nt":
+            drives = [
+                {"name": f"{ch}:\\", "path": f"{ch}:\\"}
+                for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                if os.path.exists(f"{ch}:\\")
+            ]
+        else:
+            drives = [{"name": "/", "path": "/"}]
+
+        shortcuts: list[dict[str, str]] = []
+        seen: set[str] = set()
+        candidates = [
+            ("Current Source", state.ccc_dir),
+            ("Current Library", state.pictures_dir),
+            ("Home", Path.home()),
+            ("Downloads", Path.home() / "Downloads"),
+            ("Pictures", Path.home() / "Pictures"),
+        ]
+        for label, p in candidates:
+            try:
+                if p.is_dir():
+                    resolved = str(p.resolve())
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        shortcuts.append({"name": f"{label} ({p.name or resolved})", "path": resolved})
+            except OSError:
+                continue
+
+        return {
+            "ok": True,
+            "path": "",
+            "parent": "",
+            "dirs": drives,
+            "shortcuts": shortcuts,
+            "media_count": 0,
+        }
+
+    target = Path(raw_path)
+    if not target.is_dir():
+        raise FileNotFoundError(f"Directory not found: {raw_path}")
+    resolved = target.resolve()
+    parent = "" if resolved.parent == resolved else str(resolved.parent)
+
+    dirs: list[dict[str, str]] = []
+    media_count = 0
+    try:
+        for entry in os.scandir(win_long_path(resolved)):
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name.startswith("$") or entry.name.lower() == "system volume information":
+                        continue
+                    dirs.append({"name": entry.name, "path": str(resolved / entry.name)})
+                elif entry.is_file(follow_symlinks=False):
+                    if Path(entry.name).suffix.lower() in MEDIA_EXTS:
+                        media_count += 1
+            except OSError:
+                continue
+    except PermissionError as exc:
+        raise PermissionError(f"Access denied: {resolved}") from exc
+
+    dirs.sort(key=lambda d: d["name"].lower())
+    return {
+        "ok": True,
+        "path": str(resolved),
+        "parent": parent,
+        "dirs": dirs,
+        "shortcuts": [],
+        "media_count": media_count,
+    }
+
+
 def _build_live_plan(state: AppState) -> dict[str, Any]:
     plan = _read_json(
         state.plan_path,
@@ -157,7 +254,7 @@ def _execute_single_move(
 ) -> dict[str, Any]:
     src = _safe_child_path(state.ccc_dir, rel_path)
     if src is None or not src.is_file():
-        raise FileNotFoundError(f"Source file not found in CCC: {rel_path}")
+        raise FileNotFoundError(f"Source file not found in {state.ccc_dir}: {rel_path}")
 
     folder_name = _safe_folder_name(target_folder)
     dest_dir = state.pictures_dir / folder_name
@@ -169,7 +266,6 @@ def _execute_single_move(
     item_snapshot = next((it for it in items if it.get("rel_path") == rel_path), None)
 
     if final_dest is None:
-        # Identical SHA-256 already exists in destination; remove from active queue without deleting source
         plan["items"] = [it for it in items if it.get("rel_path") != rel_path]
         dismissed = _read_json(state.dismissed_path, [])
         if rel_path not in dismissed:
@@ -215,6 +311,73 @@ def _execute_single_move(
     }
 
 
+def _start_background_scan(state: AppState, source_dir: Path, pictures_dir: Path) -> dict[str, Any]:
+    with state.scan_lock:
+        if state.scan_state.get("running"):
+            raise RuntimeError("Scan already in progress")
+
+        prev_source = state.ccc_dir.resolve()
+        state.ccc_dir = source_dir
+        state.pictures_dir = pictures_dir
+        _atomic_write_json(
+            state.server_state_path,
+            {"ccc_dir": str(source_dir), "pictures_dir": str(pictures_dir)},
+        )
+        if source_dir != prev_source and state.dismissed_path.exists():
+            try:
+                state.dismissed_path.unlink()
+            except OSError:
+                pass
+
+        state.scan_state = {
+            "running": True,
+            "stage": "starting",
+            "current": 0,
+            "total": 0,
+            "message": f"Starting scan of {source_dir}...",
+            "error": None,
+            "source_dir": str(source_dir),
+            "pictures_dir": str(pictures_dir),
+            "finished_at": None,
+        }
+        snapshot = dict(state.scan_state)
+
+    def on_progress(info: dict[str, Any]) -> None:
+        with state.scan_lock:
+            state.scan_state["stage"] = info.get("stage", state.scan_state["stage"])
+            state.scan_state["current"] = info.get("current", 0)
+            state.scan_state["total"] = info.get("total", 0)
+            state.scan_state["message"] = info.get("message", "")
+
+    def worker() -> None:
+        try:
+            from .cli import run_scan
+
+            run_scan(
+                pictures_dir=pictures_dir,
+                ccc_dir=source_dir,
+                max_ref_per_folder=MAX_REF_PER_FOLDER,
+                limit=None,
+                progress_cb=on_progress,
+                output_dir=state.output_dir,
+            )
+            with state.scan_lock:
+                state.scan_state["running"] = False
+                state.scan_state["stage"] = "done"
+                state.scan_state["finished_at"] = datetime.now().isoformat(timespec="seconds")
+        except Exception as exc:
+            with state.scan_lock:
+                state.scan_state["running"] = False
+                state.scan_state["stage"] = "error"
+                state.scan_state["error"] = str(exc)
+                state.scan_state["message"] = f"Scan failed: {exc}"
+                state.scan_state["finished_at"] = datetime.now().isoformat(timespec="seconds")
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    return snapshot
+
+
 def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
     """Create a request handler bound to `state`."""
 
@@ -254,7 +417,12 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "File not found"})
                 return
             mime, _ = mimetypes.guess_type(str(file_path))
-            ctype = mime or "application/octet-stream"
+            if file_path.suffix.lower() == ".svg":
+                ctype = "image/svg+xml"
+            elif file_path.suffix.lower() == ".json":
+                ctype = "application/manifest+json; charset=utf-8" if file_path.name == "manifest.json" else "application/json"
+            else:
+                ctype = mime or "application/octet-stream"
             file_size = file_path.stat().st_size
 
             range_hdr = self.headers.get("Range") if support_range else None
@@ -314,7 +482,7 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
             if path in {"/", "/index.html"}:
                 self._serve_file(state.web_dir / "index.html")
                 return
-            if path in {"/app.js", "/styles.css"}:
+            if path in {"/app.js", "/styles.css", "/manifest.json", "/icon.svg"}:
                 self._serve_file(state.web_dir / path.lstrip("/"))
                 return
             if path.startswith("/thumbs/"):
@@ -332,6 +500,20 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid media path"})
                     return
                 self._serve_file(target, support_range=True)
+                return
+            if path == "/api/browse":
+                qs = parse_qs(parsed.query)
+                req_path = qs.get("path", [""])[0]
+                try:
+                    self._send_json(HTTPStatus.OK, _browse_directory(state, req_path))
+                except FileNotFoundError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                except PermissionError as exc:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
+                return
+            if path == "/api/scan-status":
+                with state.scan_lock:
+                    self._send_json(HTTPStatus.OK, {"ok": True, **state.scan_state})
                 return
             if path == "/api/status":
                 with state.lock:
@@ -513,21 +695,33 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                     )
                 return
 
-            if path == "/api/rescan":
-                with state.lock:
-                    try:
-                        from .cli import run_scan
+            if path in {"/api/scan", "/api/rescan"}:
+                raw_src = str(body.get("source_dir", "")).strip()
+                raw_pic = str(body.get("pictures_dir", "")).strip()
+                src_dir = Path(raw_src) if raw_src else state.ccc_dir
+                pic_dir = Path(raw_pic) if raw_pic else state.pictures_dir
 
-                        run_scan(
-                            pictures_dir=state.pictures_dir,
-                            ccc_dir=state.ccc_dir,
-                            max_ref_per_folder=MAX_REF_PER_FOLDER,
-                            limit=None,
-                        )
-                        plan = _build_live_plan(state)
-                        self._send_json(HTTPStatus.OK, {"ok": True, "summary": plan["summary"]})
-                    except Exception as exc:
-                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+                if not src_dir.is_dir():
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Source folder does not exist: {src_dir}"})
+                    return
+                if not pic_dir.is_dir():
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Library folder does not exist: {pic_dir}"})
+                    return
+
+                src_res = src_dir.resolve()
+                pic_res = pic_dir.resolve()
+                if src_res == pic_res or src_res.is_relative_to(pic_res) or pic_res.is_relative_to(src_res):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "Source folder and destination library cannot be the same or nested inside each other."},
+                    )
+                    return
+
+                try:
+                    snapshot = _start_background_scan(state, src_res, pic_res)
+                    self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "started": True, "scan_state": snapshot})
+                except RuntimeError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
@@ -540,6 +734,15 @@ def create_server(state: AppState) -> ThreadingHTTPServer:
     return ThreadingHTTPServer((state.host, state.port), make_handler(state))
 
 
+def _detect_lan_ip() -> str | None:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except OSError:
+        return None
+
+
 def run_server(
     pictures_dir: Path = PICTURES_DIR,
     ccc_dir: Path = CCC_DIR,
@@ -548,6 +751,12 @@ def run_server(
     open_browser: bool = False,
 ) -> None:
     """Start the local companion HTTP server and block until interrupted."""
+    saved = _read_json(OUTPUT_DIR / "server_state.json", {})
+    if ccc_dir == CCC_DIR and saved.get("ccc_dir") and Path(saved["ccc_dir"]).is_dir():
+        ccc_dir = Path(saved["ccc_dir"])
+    if pictures_dir == PICTURES_DIR and saved.get("pictures_dir") and Path(saved["pictures_dir"]).is_dir():
+        pictures_dir = Path(saved["pictures_dir"])
+
     state = AppState(
         ccc_dir=ccc_dir,
         pictures_dir=pictures_dir,
@@ -558,14 +767,18 @@ def run_server(
         port=port,
     )
     server = create_server(state)
-    url = f"http://{host}:{port}"
-    print(f"Organizer companion server running at {url}")
-    print(f"  CCC     : {ccc_dir}")
-    print(f"  Pictures: {pictures_dir}")
+    local_url = f"http://{'127.0.0.1' if host == '0.0.0.0' else host}:{port}"
+    print(f"Organizer companion server running at {local_url}")
+    if host == "0.0.0.0":
+        lan_ip = _detect_lan_ip()
+        if lan_ip:
+            print(f"  LAN / Android URL : http://{lan_ip}:{port}")
+    print(f"  Source  : {ccc_dir}")
+    print(f"  Library : {pictures_dir}")
     if open_browser:
         import webbrowser
 
-        webbrowser.open(url)
+        webbrowser.open(local_url)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -161,7 +161,7 @@ class CompanionServerTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn(b"Character Sort App", raw)
 
-        for asset in ("/app.js", "/styles.css"):
+        for asset in ("/app.js", "/styles.css", "/manifest.json", "/icon.svg"):
             c, _, _ = self._request("GET", asset)
             self.assertEqual(c, 200)
 
@@ -237,6 +237,45 @@ class CompanionServerTests(unittest.TestCase):
         self.assertEqual(len(res["moved"]), 2)
         self.assertTrue((self.pic_dir / "Raven DC" / "batch1.jpg").is_file())
         self.assertTrue((self.pic_dir / "Custom Folder" / "batch2.jpg").is_file())
+
+    def test_browse_and_scan_validation(self) -> None:
+        # Empty path returns drives + shortcuts
+        code, _, raw = self._request("GET", "/api/browse?path=")
+        self.assertEqual(code, 200)
+        root_browse = json.loads(raw)
+        self.assertTrue(root_browse["ok"])
+        self.assertGreaterEqual(len(root_browse["dirs"]), 1)
+
+        # Specific directory returns subfolders and media count
+        code, _, raw = self._request("GET", f"/api/browse?path={self.tmp.name}")
+        self.assertEqual(code, 200)
+        sub_browse = json.loads(raw)
+        names = [d["name"] for d in sub_browse["dirs"]]
+        self.assertIn("CCC", names)
+        self.assertIn("Pictures", names)
+
+        # Idle scan status
+        code, _, raw = self._request("GET", "/api/scan-status")
+        self.assertEqual(code, 200)
+        self.assertFalse(json.loads(raw)["running"])
+
+        # Reject nonexistent source dir
+        with self.assertRaises(HTTPError) as ctx:
+            self._request(
+                "POST",
+                "/api/scan",
+                {"source_dir": str(Path(self.tmp.name) / "missing"), "pictures_dir": str(self.pic_dir)},
+            )
+        self.assertEqual(ctx.exception.code, 400)
+
+        # Reject source == pictures
+        with self.assertRaises(HTTPError) as ctx2:
+            self._request(
+                "POST",
+                "/api/scan",
+                {"source_dir": str(self.pic_dir), "pictures_dir": str(self.pic_dir)},
+            )
+        self.assertEqual(ctx2.exception.code, 400)
 
 
 if __name__ == "__main__":
