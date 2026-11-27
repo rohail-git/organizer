@@ -57,11 +57,23 @@
         <button class="tab" data-bucket="unidentified" type="button">Keep / Unidentified (<span data-count="unidentified">0</span>)</button>
         <button class="tab" data-bucket="duplicates" type="button">Duplicates (<span data-count="duplicates">0</span>)</button>
       </div>
-      <input
-        type="search"
-        id="searchBox"
-        placeholder="Filter by filename, character, suggested folder..."
-      />
+      <div class="view-controls">
+        <div class="segmented" role="group" aria-label="View mode">
+          <button class="seg-btn active" id="viewAlbumsBtn" type="button">Albums</button>
+          <button class="seg-btn" id="viewGridBtn" type="button">Grid</button>
+        </div>
+        <select id="sortSelect" class="sort-select" aria-label="Sort order">
+          <option value="most_suggested">Sort: Most Suggested First</option>
+          <option value="confidence">Sort: Confidence</option>
+          <option value="folder_az">Sort: Folder (A–Z)</option>
+          <option value="filename_az">Sort: Filename (A–Z)</option>
+        </select>
+        <input
+          type="search"
+          id="searchBox"
+          placeholder="Filter by filename, character, suggested folder..."
+        />
+      </div>
     </div>
   </header>
 
@@ -77,6 +89,26 @@
   <datalist id="existing-folders"></datalist>
 
   <main>
+    <div class="album-header hidden" id="albumHeader">
+      <div class="album-header-left">
+        <button class="btn" id="albumBackBtn" type="button">← All Albums</button>
+        <h2 id="albumTitle">Album</h2>
+        <span class="album-count-pill" id="albumCountBadge">0</span>
+        <span class="badge new inline hidden" id="albumNewBadge">NEW FOLDER</span>
+      </div>
+      <div class="album-header-right">
+        <input
+          type="text"
+          id="albumTargetInput"
+          class="target-input"
+          list="existing-folders"
+          placeholder="Change target folder for album..."
+        />
+        <button class="btn" id="albumRetargetBtn" type="button">Apply to All</button>
+        <button class="btn primary" id="albumMoveAllBtn" type="button">Move All in Album</button>
+      </div>
+    </div>
+    <div class="albums-grid hidden" id="albumsGrid"></div>
     <div class="grid" id="grid"></div>
     <div class="empty-state hidden" id="emptyState">
       No items match the current filter.

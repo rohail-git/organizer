@@ -17,6 +17,7 @@ A 100% local, privacy-first AI media organizer that identifies characters in uns
   - **Exact SHA-256 Deduplication:** Detects files already present in your destination library as well as internal duplicates.
   - **Video & GIF Support:** Samples frames via PyAV (`av`) without requiring a separate system `ffmpeg` install.
 - **Interactive Web App (`web/` + `organizer serve`):**
+  - **Albums / Collections & Sorting:** Groups matching suggestions into character albums (ordered by most-suggested first) with 2×2 cover collages—click any album to manually inspect, retarget, and move items one-by-one or in one batch, or switch to **Grid** view and sort by Most Suggested, Confidence, Folder (A–Z), or Filename (A–Z).
   - **Scan Any Folder (`Scan Folder...`):** Built-in directory browser lets you pick any source folder and destination character library, then start a dry-run AI scan with live progress updates.
   - **Suggestion Chips + Custom Folder Autocomplete:** Pre-fills the best suggested folder, lets you click alternate candidates, or type any existing/new folder name.
   - **Live Move & Card Removal:** Clicking **Move** (or pressing `Enter`) moves the file on disk immediately, removes the card from the UI, updates all bucket counts, and shows a toast with a one-click **Undo** button.

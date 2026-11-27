@@ -1,6 +1,7 @@
 (() => {
   const PAGE_SIZE = 60;
   const DEFAULT_COMPANION = "http://127.0.0.1:8765";
+  const UNASSIGNED_KEY = "__unassigned__";
 
   const isLocalOrigin =
     window.location.hostname === "127.0.0.1" ||
@@ -18,6 +19,8 @@
     existing_folders: [],
     items: [],
     undo_count: 0,
+    source_name: "",
+    library_name: "",
     ccc_dir: "",
     pictures_dir: "",
   };
@@ -25,6 +28,9 @@
   let activeBucket = "all";
   let searchText = "";
   let visibleLimit = PAGE_SIZE;
+  let viewMode = localStorage.getItem("organizer_view_mode") || "albums";
+  let sortMode = localStorage.getItem("organizer_sort_mode") || "most_suggested";
+  let openAlbumKey = null;
 
   // Folder browser state inside Scan Modal
   let browserTargetInput = null;
@@ -42,17 +48,26 @@
       .replace(/"/g, "&quot;");
   }
 
+  function albumKeyForItem(item) {
+    return String(item.target_folder || "").trim() || UNASSIGNED_KEY;
+  }
+
+  function stampAlbums(items) {
+    for (const it of items || []) {
+      it._album = albumKeyForItem(it);
+    }
+  }
+
   function makeDemoSvg(label, bg) {
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="220"><rect width="100%" height="100%" fill="${bg}"/><text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" fill="#e2e8f0" font-family="sans-serif" font-size="18" font-weight="700">${label}</text></svg>`;
     return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
   }
 
   function buildDemoPlan() {
-    return {
-      metadata: {
-        wd14_provider: "Demo Mode",
-        siglip_provider: "Demo Mode",
-      },
+    const demo = {
+      metadata: { wd14_provider: "Demo Mode", siglip_provider: "Demo Mode" },
+      source_name: "Demo Source",
+      library_name: "Demo Library",
       ccc_dir: "Demo Source Folder",
       pictures_dir: "Demo Library",
       existing_folders: [
@@ -66,10 +81,10 @@
       undo_count: 0,
       items: [
         {
-          rel_path: "demo_raven_dc.jpg",
+          rel_path: "demo_raven_1.jpg",
           file_size: 491200,
           is_video: false,
-          thumb_rel: makeDemoSvg("Raven DC", "#1e1b4b"),
+          thumb_rel: makeDemoSvg("Raven DC #1", "#1e1b4b"),
           bucket: "auto_existing",
           target_folder: "Raven DC",
           is_new_folder: false,
@@ -81,6 +96,21 @@
             { folder: "Raven DC", score: 0.89 },
             { folder: "Teen Titans DC", score: 0.82 },
           ],
+          filename_hint: null,
+        },
+        {
+          rel_path: "demo_raven_2.jpg",
+          file_size: 382100,
+          is_video: false,
+          thumb_rel: makeDemoSvg("Raven DC #2", "#312e81"),
+          bucket: "review_needed",
+          target_folder: "Raven DC",
+          is_new_folder: false,
+          confidence: 0.81,
+          reason: "SigLIP2 candidate (0.81)",
+          subject_score: 0.95,
+          wd14_characters: [["raven_(dc)", 0.58]],
+          siglip_top3: [{ folder: "Raven DC", score: 0.81 }],
           filename_hint: null,
         },
         {
@@ -102,7 +132,7 @@
           rel_path: "demo_frieren_clip.mp4",
           file_size: 2480100,
           is_video: true,
-          thumb_rel: makeDemoSvg("Frieren (Video)", "#312e81"),
+          thumb_rel: makeDemoSvg("Frieren (Video)", "#172554"),
           bucket: "review_needed",
           target_folder: "Frieren",
           is_new_folder: false,
@@ -115,6 +145,8 @@
         },
       ],
     };
+    stampAlbums(demo.items);
+    return demo;
   }
 
   function mediaUrl(thumbRel) {
@@ -180,7 +212,9 @@
     };
     const newFolders = new Set();
     for (const it of plan.items || []) {
-      counts[it.bucket] = (counts[it.bucket] || 0) + 1;
+      const b = it.bucket in counts ? it.bucket : "unidentified";
+      it.bucket = b;
+      counts[b] = (counts[b] || 0) + 1;
       const tf = String(it.target_folder || "").trim();
       it.is_new_folder = Boolean(tf) && !existingSet.has(tf);
       if (it.is_new_folder) newFolders.add(tf);
@@ -260,6 +294,96 @@
     return (plan.items || []).filter(
       (it) => matchesBucket(it) && matchesSearch(it)
     );
+  }
+
+  function buildAlbums(items) {
+    const existingSet = new Set(plan.existing_folders || []);
+    const groups = new Map();
+    for (const it of items) {
+      const key = it._album || albumKeyForItem(it);
+      it._album = key;
+      if (!groups.has(key)) {
+        groups.set(key, []);
+      }
+      groups.get(key).push(it);
+    }
+
+    const albums = [];
+    for (const [key, list] of groups.entries()) {
+      const isUnassigned = key === UNASSIGNED_KEY;
+      const title = isUnassigned ? "Unassigned / No Suggestion" : key;
+      const autoCount = list.filter((x) => x.bucket === "auto_existing").length;
+      const newCount = list.filter((x) => x.bucket === "propose_new_folder").length;
+      const reviewCount = list.filter((x) => x.bucket === "review_needed").length;
+      const avgConfidence =
+        list.reduce((acc, x) => acc + Number(x.confidence || 0), 0) /
+        Math.max(1, list.length);
+      albums.push({
+        key,
+        title,
+        isUnassigned,
+        items: [...list].sort(
+          (a, b) => Number(b.confidence || 0) - Number(a.confidence || 0)
+        ),
+        count: list.length,
+        autoCount,
+        newCount,
+        reviewCount,
+        avgConfidence,
+        isNew: !isUnassigned && !existingSet.has(key),
+      });
+    }
+
+    albums.sort((a, b) => {
+      if (a.isUnassigned !== b.isUnassigned) return a.isUnassigned ? 1 : -1;
+      if (sortMode === "folder_az" || sortMode === "filename_az") {
+        return a.title.localeCompare(b.title);
+      }
+      if (b.count !== a.count) return b.count - a.count;
+      if (Math.abs(b.avgConfidence - a.avgConfidence) > 1e-6) {
+        return b.avgConfidence - a.avgConfidence;
+      }
+      return a.title.localeCompare(b.title);
+    });
+    return albums;
+  }
+
+  function sortItems(items) {
+    const list = [...items];
+    if (sortMode === "filename_az") {
+      return list.sort((a, b) => a.rel_path.localeCompare(b.rel_path));
+    }
+    if (sortMode === "folder_az") {
+      return list.sort((a, b) => {
+        const fa = String(a.target_folder || "~").toLowerCase();
+        const fb = String(b.target_folder || "~").toLowerCase();
+        if (fa !== fb) return fa.localeCompare(fb);
+        return Number(b.confidence || 0) - Number(a.confidence || 0);
+      });
+    }
+    if (sortMode === "confidence") {
+      return list.sort(
+        (a, b) => Number(b.confidence || 0) - Number(a.confidence || 0)
+      );
+    }
+    // Default: most_suggested (group by largest suggested folder count first)
+    const counts = new Map();
+    for (const it of list) {
+      const k = it._album || albumKeyForItem(it);
+      counts.set(k, (counts.get(k) || 0) + 1);
+    }
+    return list.sort((a, b) => {
+      const ka = a._album || albumKeyForItem(a);
+      const kb = b._album || albumKeyForItem(b);
+      const ua = ka === UNASSIGNED_KEY;
+      const ub = kb === UNASSIGNED_KEY;
+      if (ua !== ub) return ua ? 1 : -1;
+      const ca = counts.get(ka) || 0;
+      const cb = counts.get(kb) || 0;
+      if (cb !== ca) return cb - ca;
+      if (ka !== kb) return ka.localeCompare(kb);
+      return Number(b.confidence || 0) - Number(a.confidence || 0);
+    });
   }
 
   function buildSuggestions(item) {
@@ -463,6 +587,7 @@
           clearInterval(scanPollTimer);
           scanPollTimer = null;
           if (st.stage === "done") {
+            openAlbumKey = null;
             await loadPlanFromServer();
             showToast(st.message || "Scan complete.");
           } else if (st.stage === "error") {
@@ -554,7 +679,7 @@
       setTimeout(() => {
         populateDatalist();
         updateHeaderCounts();
-        renderGrid();
+        renderView();
       }, 200);
 
       showToast(`Moved ${item.rel_path} → ${dest}`, {
@@ -585,7 +710,7 @@
       card.classList.add("removing");
       setTimeout(() => {
         updateHeaderCounts();
-        renderGrid();
+        renderView();
       }, 180);
     } catch (err) {
       showToast(`Skip failed: ${err.message}`, { error: true });
@@ -597,9 +722,10 @@
       if (demoMode) {
         const rec = demoUndoStack.pop();
         if (!rec) return;
+        rec.item._album = albumKeyForItem(rec.item);
         plan.items.unshift(rec.item);
         updateHeaderCounts();
-        renderGrid();
+        renderView();
         showToast(`Restored ${rec.item.rel_path}`);
         return;
       }
@@ -613,6 +739,7 @@
         throw new Error(data.error || `HTTP ${res.status}`);
       }
       if (data.restored) {
+        data.restored._album = albumKeyForItem(data.restored);
         plan.items.unshift(data.restored);
       }
       if (Array.isArray(data.existing_folders)) {
@@ -621,39 +748,45 @@
       plan.undo_count = data.undo_count ?? 0;
       populateDatalist();
       updateHeaderCounts();
-      renderGrid();
+      renderView();
       showToast(`Restored ${data.rel_path}`);
     } catch (err) {
       showToast(`Undo failed: ${err.message}`, { error: true });
     }
   }
 
-  async function handleBatchMoveVisible() {
-    const candidates = filteredItems()
-      .slice(0, visibleLimit)
-      .filter((it) => String(it.target_folder || "").trim() !== "");
-    if (!candidates.length) {
-      showToast("No visible items have a target folder set.", { error: true });
+  async function executeBatchMoves(candidates, label) {
+    const valid = candidates.filter(
+      (it) => String(it.target_folder || "").trim() !== ""
+    );
+    if (!valid.length) {
+      showToast("No items have a target folder set.", { error: true });
       return;
     }
     const ok = window.confirm(
-      `Move ${candidates.length} currently shown item(s) to their target folders?`
+      `Move ${valid.length} item(s)${label ? ` (${label})` : ""} to their target folders?`
     );
     if (!ok) return;
 
     const btn = el("moveVisibleBtn");
+    const albumBtn = el("albumMoveAllBtn");
     btn.disabled = true;
-    btn.textContent = "Moving batch...";
+    albumBtn.disabled = true;
     try {
       if (demoMode) {
-        for (const it of candidates) {
+        for (const it of valid) {
           demoUndoStack.push({ item: { ...it }, target_folder: it.target_folder });
+          if (!plan.existing_folders.includes(it.target_folder)) {
+            plan.existing_folders.push(it.target_folder);
+            plan.existing_folders.sort((a, b) => a.localeCompare(b));
+          }
         }
-        const movedSet = new Set(candidates.map((x) => x.rel_path));
+        const movedSet = new Set(valid.map((x) => x.rel_path));
         plan.items = plan.items.filter((x) => !movedSet.has(x.rel_path));
+        populateDatalist();
         updateHeaderCounts();
-        renderGrid();
-        showToast(`Moved ${candidates.length} demo item(s).`);
+        renderView();
+        showToast(`Moved ${valid.length} demo item(s).`);
         return;
       }
 
@@ -661,7 +794,7 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          moves: candidates.map((it) => ({
+          moves: valid.map((it) => ({
             rel_path: it.rel_path,
             target_folder: it.target_folder,
           })),
@@ -682,7 +815,7 @@
       plan.undo_count = data.undo_count ?? plan.undo_count;
       populateDatalist();
       updateHeaderCounts();
-      renderGrid();
+      renderView();
       showToast(
         `Batch complete: ${(data.moved || []).length} moved, ${(data.skipped || []).length} skipped, ${(data.errors || []).length} errors`
       );
@@ -690,20 +823,98 @@
       showToast(`Batch move failed: ${err.message}`, { error: true });
     } finally {
       btn.disabled = false;
-      btn.textContent = "Move All Visible";
+      albumBtn.disabled = false;
     }
   }
 
-  function renderGrid() {
+  function renderAlbumOverview(items) {
+    const albumsGrid = el("albumsGrid");
     const grid = el("grid");
-    const items = filteredItems();
-    const slice = items.slice(0, visibleLimit);
+    const albumHeader = el("albumHeader");
+    albumsGrid.classList.remove("hidden");
+    grid.classList.add("hidden");
+    albumHeader.classList.add("hidden");
+    el("loadMoreWrap").classList.add("hidden");
+
+    const albums = buildAlbums(items);
+    albumsGrid.innerHTML = "";
+    el("emptyState").classList.toggle("hidden", albums.length > 0);
+
+    const frag = document.createDocumentFragment();
+    for (const album of albums) {
+      const card = document.createElement("article");
+      card.className = "album-card";
+
+      const thumbs = album.items.slice(0, 4);
+      const collageClass =
+        thumbs.length <= 1 ? "album-collage single" : thumbs.length === 2 ? "album-collage duo" : "album-collage";
+
+      const breakdownParts = [];
+      if (album.autoCount) breakdownParts.push(`${album.autoCount} auto`);
+      if (album.newCount) breakdownParts.push(`${album.newCount} new`);
+      if (album.reviewCount) breakdownParts.push(`${album.reviewCount} review`);
+      const breakdown = breakdownParts.join(" • ") || `${album.count} items`;
+
+      const collageHtml = thumbs
+        .map((it) =>
+          it.thumb_rel
+            ? `<img loading="lazy" src="${esc(mediaUrl(it.thumb_rel))}" alt="">`
+            : `<div class="collage-placeholder">${esc(it.rel_path)}</div>`
+        )
+        .join("");
+
+      card.innerHTML = `
+        <div class="${collageClass}" title="Open ${esc(album.title)} album">
+          ${collageHtml}
+          ${album.isNew ? '<span class="badge new">NEW FOLDER</span>' : ""}
+        </div>
+        <div class="album-info">
+          <div class="album-title-row">
+            <span class="album-name">${esc(album.title)}</span>
+            <span class="album-count-pill">${album.count}</span>
+          </div>
+          <div class="album-meta">${esc(breakdown)}</div>
+          <div class="album-actions">
+            <button class="btn accent open-album-btn" type="button">Open Album (${album.count})</button>
+            ${
+              !album.isUnassigned
+                ? `<button class="btn subtle move-album-btn" type="button" title="Move all ${album.count} items to ${esc(album.title)}">Move All</button>`
+                : ""
+            }
+          </div>
+        </div>
+      `;
+
+      const openFn = () => {
+        openAlbumKey = album.key;
+        visibleLimit = PAGE_SIZE;
+        renderView();
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      };
+      card.querySelector(".album-collage").addEventListener("click", openFn);
+      card.querySelector(".open-album-btn").addEventListener("click", openFn);
+      const moveAllBtn = card.querySelector(".move-album-btn");
+      if (moveAllBtn) {
+        moveAllBtn.addEventListener("click", () =>
+          executeBatchMoves(album.items, `album "${album.title}"`)
+        );
+      }
+      frag.appendChild(card);
+    }
+    albumsGrid.appendChild(frag);
+  }
+
+  function renderCardsGrid(items) {
+    const grid = el("grid");
+    const sorted = sortItems(items);
+    const slice = sorted.slice(0, visibleLimit);
     const existingSet = new Set(plan.existing_folders || []);
 
+    grid.classList.remove("hidden");
     grid.innerHTML = "";
-    el("emptyState").classList.toggle("hidden", items.length > 0);
+    el("emptyState").classList.toggle("hidden", sorted.length > 0);
 
-    const remaining = items.length - slice.length;
+    const remaining = sorted.length - slice.length;
     el("loadMoreWrap").classList.toggle("hidden", remaining <= 0);
     if (remaining > 0) {
       el("loadMoreBtn").textContent = `Show More (${remaining} remaining)`;
@@ -803,6 +1014,48 @@
     grid.appendChild(frag);
   }
 
+  function syncViewButtons() {
+    el("viewAlbumsBtn").classList.toggle("active", viewMode === "albums");
+    el("viewGridBtn").classList.toggle("active", viewMode === "grid");
+    el("sortSelect").value = sortMode;
+  }
+
+  function renderView() {
+    syncViewButtons();
+    const items = filteredItems();
+
+    if (viewMode === "albums" && openAlbumKey === null) {
+      renderAlbumOverview(items);
+      return;
+    }
+
+    el("albumsGrid").classList.add("hidden");
+
+    if (viewMode === "albums" && openAlbumKey !== null) {
+      const albumItems = items.filter(
+        (it) => (it._album || albumKeyForItem(it)) === openAlbumKey
+      );
+      const isUnassigned = openAlbumKey === UNASSIGNED_KEY;
+      const title = isUnassigned ? "Unassigned / No Suggestion" : openAlbumKey;
+      const existingSet = new Set(plan.existing_folders || []);
+      const isNew = !isUnassigned && !existingSet.has(openAlbumKey);
+
+      el("albumHeader").classList.remove("hidden");
+      el("albumTitle").textContent = title;
+      el("albumCountBadge").textContent = `${albumItems.length} item${albumItems.length === 1 ? "" : "s"}`;
+      el("albumNewBadge").classList.toggle("hidden", !isNew);
+      el("albumTargetInput").value = isUnassigned ? "" : openAlbumKey;
+      el("albumMoveAllBtn").disabled = albumItems.every(
+        (x) => !String(x.target_folder || "").trim()
+      );
+      renderCardsGrid(albumItems);
+      return;
+    }
+
+    el("albumHeader").classList.add("hidden");
+    renderCardsGrid(items);
+  }
+
   async function loadPlanFromServer() {
     demoMode = false;
     try {
@@ -810,6 +1063,7 @@
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       plan = data;
+      stampAlbums(plan.items);
       const srcLabel = plan.source_name || "Source";
       const libLabel = plan.library_name || "Library";
       el("subtitleMeta").textContent =
@@ -817,7 +1071,7 @@
       setStatus("online", `Connected (${apiBase || window.location.origin})`);
       populateDatalist();
       updateHeaderCounts();
-      renderGrid();
+      renderView();
       pollScanStatusOnce();
     } catch (_err) {
       setStatus("offline", "Companion Offline");
@@ -843,17 +1097,89 @@
     el("demoBtn").addEventListener("click", () => {
       demoMode = true;
       demoUndoStack = [];
+      openAlbumKey = null;
       plan = buildDemoPlan();
       setStatus("demo", "Demo Mode (in-memory)");
       el("subtitleMeta").textContent = "Interactive Demo Mode — moves update in memory only.";
       populateDatalist();
       updateHeaderCounts();
-      renderGrid();
+      renderView();
     });
 
     el("undoBtn").addEventListener("click", () => handleUndo(null));
     el("scanBtn").addEventListener("click", openScanModal);
-    el("moveVisibleBtn").addEventListener("click", handleBatchMoveVisible);
+
+    el("moveVisibleBtn").addEventListener("click", () => {
+      const items = filteredItems();
+      if (viewMode === "albums" && openAlbumKey !== null) {
+        const albumItems = items.filter(
+          (it) => (it._album || albumKeyForItem(it)) === openAlbumKey
+        );
+        executeBatchMoves(albumItems, `album "${openAlbumKey}"`);
+      } else if (viewMode === "albums") {
+        executeBatchMoves(items, "all filtered items");
+      } else {
+        executeBatchMoves(sortItems(items).slice(0, visibleLimit), "visible items");
+      }
+    });
+
+    // View mode & sorting
+    el("viewAlbumsBtn").addEventListener("click", () => {
+      viewMode = "albums";
+      openAlbumKey = null;
+      localStorage.setItem("organizer_view_mode", viewMode);
+      renderView();
+    });
+
+    el("viewGridBtn").addEventListener("click", () => {
+      viewMode = "grid";
+      openAlbumKey = null;
+      localStorage.setItem("organizer_view_mode", viewMode);
+      renderView();
+    });
+
+    el("sortSelect").addEventListener("change", (e) => {
+      sortMode = e.target.value;
+      localStorage.setItem("organizer_sort_mode", sortMode);
+      visibleLimit = PAGE_SIZE;
+      renderView();
+    });
+
+    // Album Detail Bar actions
+    el("albumBackBtn").addEventListener("click", () => {
+      openAlbumKey = null;
+      visibleLimit = PAGE_SIZE;
+      renderView();
+    });
+
+    el("albumRetargetBtn").addEventListener("click", () => {
+      if (openAlbumKey === null) return;
+      const newTarget = el("albumTargetInput").value.trim();
+      const items = filteredItems().filter(
+        (it) => (it._album || albumKeyForItem(it)) === openAlbumKey
+      );
+      const nextKey = newTarget || UNASSIGNED_KEY;
+      for (const it of items) {
+        it.target_folder = newTarget;
+        it._album = nextKey;
+      }
+      openAlbumKey = nextKey;
+      updateHeaderCounts();
+      renderView();
+      showToast(
+        newTarget
+          ? `Updated ${items.length} item(s) target → ${newTarget}`
+          : `Cleared target on ${items.length} item(s)`
+      );
+    });
+
+    el("albumMoveAllBtn").addEventListener("click", () => {
+      if (openAlbumKey === null) return;
+      const albumItems = filteredItems().filter(
+        (it) => (it._album || albumKeyForItem(it)) === openAlbumKey
+      );
+      executeBatchMoves(albumItems, `album "${openAlbumKey}"`);
+    });
 
     // Scan Modal events
     el("scanCloseBtn").addEventListener("click", closeScanModal);
@@ -881,20 +1207,21 @@
         document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         activeBucket = btn.dataset.bucket;
+        openAlbumKey = null;
         visibleLimit = PAGE_SIZE;
-        renderGrid();
+        renderView();
       });
     });
 
     el("searchBox").addEventListener("input", (e) => {
       searchText = e.target.value.trim();
       visibleLimit = PAGE_SIZE;
-      renderGrid();
+      renderView();
     });
 
     el("loadMoreBtn").addEventListener("click", () => {
       visibleLimit += PAGE_SIZE;
-      renderGrid();
+      renderView();
     });
 
     el("modalCloseBtn").addEventListener("click", closeLightbox);
