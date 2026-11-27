@@ -3,7 +3,7 @@
 A 100% local, privacy-first AI media organizer that identifies female characters in unsorted image/video folders using **WD14 (EVA02-Large v3)** and **SigLIP2** visual reference matching, then gives you an interactive web app with per-card folder suggestions, custom folder creation, one-click **Move**, and instant **Undo**.
 
 - **GitHub Repository:** https://github.com/rohailshah/organizer
-- **Live Web App (Vercel):** _Deploying..._
+- **Live Web App (Vercel):** https://organizer-brown-kappa.vercel.app
 
 ---
 
