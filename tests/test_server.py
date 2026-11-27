@@ -358,6 +358,42 @@ class CompanionServerTests(unittest.TestCase):
         self.assertEqual([it["rel_path"] for it in updated["items"]], ["a.jpg"])
         self.assertTrue(any("skipped AI models" in m for m in progress_msgs))
 
+    def test_move_elsewhere_and_undo(self) -> None:
+        outside_parent = Path(self.tmp.name) / "Outside"
+        outside_parent.mkdir()
+        new_sub = outside_parent / "Misc Memes"
+
+        # Move batch1.jpg to a new leaf directory outside Pictures
+        code, _, raw = self._request(
+            "POST",
+            "/api/move",
+            {"rel_path": "batch1.jpg", "dest_dir": str(new_sub)},
+        )
+        self.assertEqual(code, 200)
+        res = json.loads(raw)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["created_folder"])
+        self.assertTrue((new_sub / "batch1.jpg").is_file())
+        self.assertFalse((self.ccc_dir / "batch1.jpg").exists())
+        self.assertTrue(any(r["path"] == str(new_sub.resolve()) for r in res["recent_elsewhere"]))
+
+        # Verify plan now reflects 3 remaining items and recent_elsewhere
+        _, _, plan_raw = self._request("GET", "/api/plan")
+        plan_data = json.loads(plan_raw)
+        self.assertEqual(plan_data["summary"]["total_files"], 3)
+        self.assertTrue(any(r["path"] == str(new_sub.resolve()) for r in plan_data["recent_elsewhere"]))
+
+        # Undo restores batch1.jpg and removes empty newly created outside directory
+        code, _, undo_raw = self._request("POST", "/api/undo", {})
+        self.assertEqual(code, 200)
+        self.assertTrue((self.ccc_dir / "batch1.jpg").is_file())
+        self.assertFalse(new_sub.exists())
+
+        # Reject moving into the same source directory
+        with self.assertRaises(HTTPError) as ctx:
+            self._request("POST", "/api/move", {"rel_path": "batch1.jpg", "dest_dir": str(self.ccc_dir)})
+        self.assertEqual(ctx.exception.code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()

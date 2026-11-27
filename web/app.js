@@ -17,6 +17,7 @@
     metadata: {},
     summary: { total_files: 0, counts: {}, proposed_new_folders: [] },
     existing_folders: [],
+    recent_elsewhere: [],
     items: [],
     undo_count: 0,
     source_name: "",
@@ -32,10 +33,14 @@
   let sortMode = localStorage.getItem("organizer_sort_mode") || "most_suggested";
   let openAlbumKey = null;
 
-  // Folder browser state inside Scan Modal
+  // Folder browser state inside Scan Modal & Elsewhere Modal
   let browserTargetInput = null;
   let browserCurrentPath = "";
   let browserParentPath = "";
+  let elsewhereCurrentPath = "";
+  let elsewhereParentPath = "";
+  let elsewhereItem = null;
+  let elsewhereCard = null;
   let scanPollTimer = null;
 
   const el = (id) => document.getElementById(id);
@@ -451,7 +456,7 @@
     el("scanModal").classList.add("hidden");
   }
 
-  async function browsePath(path) {
+  async function browseInto(path, cfg) {
     try {
       const url = `${apiBase}/api/browse?path=${encodeURIComponent(path || "")}`;
       const res = await fetch(url, { cache: "no-store" });
@@ -459,22 +464,21 @@
       if (!res.ok || !data.ok) {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
-      browserCurrentPath = data.path || "";
-      browserParentPath = data.parent || "";
-      el("browserPathLabel").textContent =
-        browserCurrentPath || "Drives & Shortcuts";
-      el("browserUpBtn").disabled = !browserCurrentPath;
-      el("browserUseBtn").disabled = !browserCurrentPath;
+      cfg.setPaths(data.path || "", data.parent || "");
+      cfg.pathLabel.textContent = data.path || "Drives & Shortcuts";
+      cfg.upBtn.disabled = !data.path;
+      cfg.useBtn.disabled = !data.path;
 
-      const badge = el("browserMediaBadge");
-      if (browserCurrentPath) {
-        badge.textContent = `${data.media_count || 0} media files`;
-        badge.classList.remove("hidden");
-      } else {
-        badge.classList.add("hidden");
+      if (cfg.mediaBadge) {
+        if (data.path) {
+          cfg.mediaBadge.textContent = `${data.media_count || 0} media files`;
+          cfg.mediaBadge.classList.remove("hidden");
+        } else {
+          cfg.mediaBadge.classList.add("hidden");
+        }
       }
 
-      const list = el("browserList");
+      const list = cfg.listEl;
       list.innerHTML = "";
 
       if (data.shortcuts && data.shortcuts.length) {
@@ -487,7 +491,7 @@
           btn.type = "button";
           btn.className = "browser-item";
           btn.textContent = `★ ${sc.name} — ${sc.path}`;
-          btn.addEventListener("click", () => browsePath(sc.path));
+          btn.addEventListener("click", () => browseInto(sc.path, cfg));
           list.appendChild(btn);
         }
       }
@@ -495,14 +499,14 @@
       if (data.dirs && data.dirs.length) {
         const lbl = document.createElement("div");
         lbl.className = "browser-section-label";
-        lbl.textContent = browserCurrentPath ? "Subfolders" : "Drives";
+        lbl.textContent = data.path ? "Subfolders" : "Drives";
         list.appendChild(lbl);
         for (const d of data.dirs) {
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "browser-item";
           btn.textContent = `📁 ${d.name}`;
-          btn.addEventListener("click", () => browsePath(d.path));
+          btn.addEventListener("click", () => browseInto(d.path, cfg));
           list.appendChild(btn);
         }
       } else if (!data.shortcuts || !data.shortcuts.length) {
@@ -516,11 +520,148 @@
     }
   }
 
+  function scanBrowserConfig() {
+    return {
+      pathLabel: el("browserPathLabel"),
+      upBtn: el("browserUpBtn"),
+      useBtn: el("browserUseBtn"),
+      mediaBadge: el("browserMediaBadge"),
+      listEl: el("browserList"),
+      setPaths: (cur, par) => {
+        browserCurrentPath = cur;
+        browserParentPath = par;
+      },
+    };
+  }
+
+  function elsewhereBrowserConfig() {
+    return {
+      pathLabel: el("elsewherePathLabel"),
+      upBtn: el("elsewhereUpBtn"),
+      useBtn: el("elsewhereUseBtn"),
+      mediaBadge: null,
+      listEl: el("elsewhereList"),
+      setPaths: (cur, par) => {
+        elsewhereCurrentPath = cur;
+        elsewhereParentPath = par;
+      },
+    };
+  }
+
+  function browsePath(path) {
+    return browseInto(path, scanBrowserConfig());
+  }
+
   function openFolderBrowser(targetInput) {
     browserTargetInput = targetInput;
     el("folderBrowser").classList.remove("hidden");
     const seed = targetInput.value.trim();
     browsePath(seed);
+  }
+
+  function openElsewhereModal(item, card) {
+    elsewhereItem = item;
+    elsewhereCard = card;
+    el("elsewhereFileLabel").textContent = item.rel_path;
+    el("elsewhereSubfolderInput").value = "";
+    el("elsewhereBrowser").classList.add("hidden");
+
+    const recent = plan.recent_elsewhere || [];
+    const recentWrap = el("elsewhereRecentWrap");
+    const recentChips = el("elsewhereRecentChips");
+    recentChips.innerHTML = "";
+    if (recent.length) {
+      recentWrap.classList.remove("hidden");
+      for (const r of recent) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "chip";
+        chip.textContent = `${r.name} (${r.path})`;
+        chip.addEventListener("click", () => {
+          el("elsewherePathInput").value = r.path;
+        });
+        recentChips.appendChild(chip);
+      }
+      if (!el("elsewherePathInput").value.trim()) {
+        el("elsewherePathInput").value = recent[0].path;
+      }
+    } else {
+      recentWrap.classList.add("hidden");
+    }
+
+    el("elsewhereModal").classList.remove("hidden");
+  }
+
+  function closeElsewhereModal() {
+    el("elsewhereModal").classList.add("hidden");
+    elsewhereItem = null;
+    elsewhereCard = null;
+  }
+
+  function joinPaths(base, sub) {
+    const b = base.replace(/[\\/]+$/, "");
+    const s = sub.replace(/^[\\/]+|[\\/]+$/g, "");
+    if (!s) return base;
+    const sep = b.includes("\\") ? "\\" : "/";
+    return `${b}${sep}${s}`;
+  }
+
+  async function handleConfirmElsewhere() {
+    if (!elsewhereItem || !elsewhereCard) return;
+    const basePath = el("elsewherePathInput").value.trim();
+    const sub = el("elsewhereSubfolderInput").value.trim();
+    if (!basePath) {
+      showToast("Pick or enter a destination folder first.", { error: true });
+      return;
+    }
+    const destDir = sub ? joinPaths(basePath, sub) : basePath;
+    const item = elsewhereItem;
+    const card = elsewhereCard;
+    const btn = el("elsewhereConfirmBtn");
+    btn.disabled = true;
+    btn.textContent = "Moving...";
+
+    try {
+      let undoId = null;
+      let folderLabel = destDir;
+      if (demoMode) {
+        demoUndoStack.push({ item: { ...item }, target_folder: destDir });
+        plan.items = plan.items.filter((x) => x.rel_path !== item.rel_path);
+      } else {
+        const res = await fetch(`${apiBase}/api/move`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rel_path: item.rel_path, dest_dir: destDir }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        undoId = data.id || null;
+        folderLabel = data.target_folder || destDir;
+        plan.undo_count = data.undo_count ?? plan.undo_count;
+        if (Array.isArray(data.recent_elsewhere)) {
+          plan.recent_elsewhere = data.recent_elsewhere;
+        }
+        plan.items = plan.items.filter((x) => x.rel_path !== item.rel_path);
+      }
+
+      closeElsewhereModal();
+      card.classList.add("removing");
+      setTimeout(() => {
+        updateHeaderCounts();
+        renderView();
+      }, 200);
+      showToast(`Moved ${item.rel_path} → ${folderLabel}`, {
+        undoId,
+        demoUndo: demoMode,
+      });
+    } catch (err) {
+      showToast(`Move failed: ${err.message}`, { error: true });
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Move Here";
+    }
   }
 
   function renderScanState(st) {
@@ -961,6 +1102,7 @@
           <div class="move-bar">
             <input class="target-input" list="existing-folders" value="${esc(item.target_folder || "")}" placeholder="Pick or type folder..." />
             <button class="btn primary move-btn" type="button">Move</button>
+            <button class="btn subtle other-btn" type="button" title="Move to another folder outside library">Other...</button>
             <button class="btn subtle skip-btn" type="button" title="Hide from list without moving">Skip</button>
           </div>
         </div>
@@ -970,6 +1112,7 @@
       const newBadge = card.querySelector(".badge.new");
       const input = card.querySelector(".target-input");
       const moveBtn = card.querySelector(".move-btn");
+      const otherBtn = card.querySelector(".other-btn");
       const skipBtn = card.querySelector(".skip-btn");
       const chipsDiv = card.querySelector(".chips");
 
@@ -1007,6 +1150,7 @@
       moveBtn.addEventListener("click", () =>
         handleMove(item, card, input.value, moveBtn)
       );
+      otherBtn.addEventListener("click", () => openElsewhereModal(item, card));
       skipBtn.addEventListener("click", () => handleDismiss(item, card));
 
       frag.appendChild(card);
@@ -1202,6 +1346,31 @@
     });
     el("startScanBtn").addEventListener("click", handleStartScan);
 
+    // Move Elsewhere Modal events
+    el("elsewhereCloseBtn").addEventListener("click", closeElsewhereModal);
+    el("elsewhereBackdrop").addEventListener("click", closeElsewhereModal);
+    el("elsewhereBrowseBtn").addEventListener("click", () => {
+      if (demoMode) {
+        showToast("Browsing folders requires the local companion server.", { error: true });
+        return;
+      }
+      el("elsewhereBrowser").classList.remove("hidden");
+      browseInto(el("elsewherePathInput").value.trim(), elsewhereBrowserConfig());
+    });
+    el("elsewhereDrivesBtn").addEventListener("click", () =>
+      browseInto("", elsewhereBrowserConfig())
+    );
+    el("elsewhereUpBtn").addEventListener("click", () =>
+      browseInto(elsewhereParentPath, elsewhereBrowserConfig())
+    );
+    el("elsewhereUseBtn").addEventListener("click", () => {
+      if (elsewhereCurrentPath) {
+        el("elsewherePathInput").value = elsewhereCurrentPath;
+      }
+      el("elsewhereBrowser").classList.add("hidden");
+    });
+    el("elsewhereConfirmBtn").addEventListener("click", handleConfirmElsewhere);
+
     document.querySelectorAll(".tab").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
@@ -1230,6 +1399,7 @@
       if (e.key === "Escape") {
         closeLightbox();
         closeScanModal();
+        closeElsewhereModal();
       }
     });
   }

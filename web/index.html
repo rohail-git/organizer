@@ -191,6 +191,56 @@
     </div>
   </div>
 
+  <div class="modal hidden" id="elsewhereModal" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" id="elsewhereBackdrop"></div>
+    <div class="modal-dialog scan-dialog">
+      <div class="modal-head">
+        <span class="modal-title">Move File Elsewhere</span>
+        <button class="btn" id="elsewhereCloseBtn" type="button">Close (Esc)</button>
+      </div>
+      <div class="scan-body">
+        <div class="fname" id="elsewhereFileLabel"></div>
+
+        <div class="field-group hidden" id="elsewhereRecentWrap">
+          <label>Recent Elsewhere Folders</label>
+          <div class="chips" id="elsewhereRecentChips"></div>
+        </div>
+
+        <div class="field-group">
+          <label for="elsewherePathInput">Destination Folder (any folder on your PC)</label>
+          <div class="path-row">
+            <input type="text" id="elsewherePathInput" class="path-input" placeholder="Browse or enter destination folder..." />
+            <button class="btn" id="elsewhereBrowseBtn" type="button">Browse</button>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="elsewhereSubfolderInput">Optional New Subfolder Name</label>
+          <input type="text" id="elsewhereSubfolderInput" class="path-input" placeholder="Optional new subfolder inside destination..." />
+        </div>
+
+        <div class="browser-panel hidden" id="elsewhereBrowser">
+          <div class="browser-head">
+            <div class="browser-nav">
+              <button class="btn" id="elsewhereDrivesBtn" type="button">Drives</button>
+              <button class="btn" id="elsewhereUpBtn" type="button">Up (..)</button>
+              <span class="browser-path" id="elsewherePathLabel">Drives & Shortcuts</span>
+            </div>
+            <div class="browser-actions">
+              <button class="btn primary" id="elsewhereUseBtn" type="button">Use This Folder</button>
+            </div>
+          </div>
+          <div class="browser-list" id="elsewhereList"></div>
+        </div>
+
+        <div class="scan-footer">
+          <span class="muted">Moves the file out of your intake folder with full Undo support.</span>
+          <button class="btn primary" id="elsewhereConfirmBtn" type="button">Move Here</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div class="toast-container" id="toastContainer"></div>
 
   <script src="/app.js"></script>

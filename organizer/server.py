@@ -79,6 +79,10 @@ class AppState:
     def server_state_path(self) -> Path:
         return self.output_dir / "server_state.json"
 
+    @property
+    def recent_elsewhere_path(self) -> Path:
+        return self.output_dir / "recent_elsewhere.json"
+
 
 def _atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -242,6 +246,7 @@ def _build_live_plan(state: AppState) -> dict[str, Any]:
 
     undo_stack = _read_json(state.undo_path, [])
     plan["existing_folders"] = existing
+    plan["recent_elsewhere"] = _load_recent_elsewhere(state)
     plan["items"] = live_items
     plan["summary"] = _recompute_summary(live_items, existing)
     plan["undo_count"] = len(undo_stack)
@@ -252,19 +257,52 @@ def _build_live_plan(state: AppState) -> dict[str, Any]:
     return plan
 
 
+def _load_recent_elsewhere(state: AppState) -> list[dict[str, str]]:
+    raw = _read_json(state.recent_elsewhere_path, [])
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, str]] = []
+    for entry in raw:
+        p_str = str(entry.get("path", "")).strip()
+        if p_str and Path(p_str).is_dir():
+            out.append({"name": str(entry.get("name") or Path(p_str).name or p_str), "path": p_str})
+    return out[:8]
+
+
+def _record_recent_elsewhere(state: AppState, dest_path: Path) -> list[dict[str, str]]:
+    resolved = str(dest_path.resolve())
+    label = dest_path.name or resolved
+    existing = [e for e in _load_recent_elsewhere(state) if e["path"].lower() != resolved.lower()]
+    updated = [{"name": label, "path": resolved}, *existing][:8]
+    _atomic_write_json(state.recent_elsewhere_path, updated)
+    return updated
+
+
 def _execute_single_move(
     state: AppState,
     plan: dict[str, Any],
     undo_stack: list[dict[str, Any]],
     rel_path: str,
-    target_folder: str,
+    target_folder: str = "",
+    dest_dir_raw: str = "",
 ) -> dict[str, Any]:
     src = _safe_child_path(state.ccc_dir, rel_path)
     if src is None or not src.is_file():
         raise FileNotFoundError(f"Source file not found in {state.ccc_dir}: {rel_path}")
 
-    folder_name = _safe_folder_name(target_folder)
-    dest_dir = state.pictures_dir / folder_name
+    is_elsewhere = bool(dest_dir_raw.strip())
+    if is_elsewhere:
+        dest_path = Path(dest_dir_raw.strip()).resolve()
+        if dest_path == src.parent.resolve():
+            raise ValueError("Destination folder cannot be the same as the source file's folder.")
+        if not dest_path.is_dir() and not dest_path.parent.is_dir():
+            raise ValueError(f"Parent folder does not exist: {dest_path.parent}")
+        dest_dir = dest_path
+        folder_name = dest_path.name or str(dest_path)
+    else:
+        folder_name = _safe_folder_name(target_folder)
+        dest_dir = state.pictures_dir / folder_name
+
     created_folder = not dest_dir.exists()
 
     final_dest, status = _resolve_collision(dest_dir / src.name, src)
@@ -297,13 +335,16 @@ def _execute_single_move(
         "rel_path": rel_path,
         "src": str(src),
         "dest": str(final_dest),
+        "dest_dir": str(dest_dir),
         "target_folder": folder_name,
         "created_folder": created_folder,
         "item_snapshot": item_snapshot,
     }
     undo_stack.append(record)
     plan["items"] = [it for it in items if it.get("rel_path") != rel_path]
-    if folder_name not in plan.get("existing_folders", []):
+    if is_elsewhere:
+        _record_recent_elsewhere(state, dest_dir)
+    elif folder_name not in plan.get("existing_folders", []):
         plan.setdefault("existing_folders", []).append(folder_name)
 
     return {
@@ -314,6 +355,7 @@ def _execute_single_move(
         "rel_path": rel_path,
         "target_folder": folder_name,
         "dest": str(final_dest),
+        "dest_dir": str(dest_dir),
         "created_folder": created_folder,
     }
 
@@ -566,14 +608,20 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
             if path == "/api/move":
                 rel_path = str(body.get("rel_path", "")).strip()
                 target_folder = str(body.get("target_folder", "")).strip()
-                if not rel_path or not target_folder:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "rel_path and target_folder required"})
+                dest_dir_raw = str(body.get("dest_dir", "")).strip()
+                if not rel_path or (not target_folder and not dest_dir_raw):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "error": "rel_path and either target_folder or dest_dir required"},
+                    )
                     return
                 with state.lock:
                     try:
                         plan = _build_live_plan(state)
                         undo_stack = _read_json(state.undo_path, [])
-                        res = _execute_single_move(state, plan, undo_stack, rel_path, target_folder)
+                        res = _execute_single_move(
+                            state, plan, undo_stack, rel_path, target_folder=target_folder, dest_dir_raw=dest_dir_raw
+                        )
                         existing = _live_folders(state.pictures_dir)
                         plan["existing_folders"] = existing
                         plan["summary"] = _recompute_summary(plan["items"], existing)
@@ -582,6 +630,7 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                         res["undo_count"] = len(undo_stack)
                         res["summary"] = plan["summary"]
                         res["existing_folders"] = existing
+                        res["recent_elsewhere"] = _load_recent_elsewhere(state)
                         self._send_json(HTTPStatus.OK, res)
                     except FileNotFoundError as exc:
                         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
@@ -659,7 +708,7 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                     src.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(win_long_path(dest), win_long_path(src))
                     if rec.get("created_folder"):
-                        folder_dir = state.pictures_dir / rec["target_folder"]
+                        folder_dir = Path(rec["dest_dir"]) if rec.get("dest_dir") else (state.pictures_dir / rec["target_folder"])
                         try:
                             if folder_dir.exists() and not any(folder_dir.iterdir()):
                                 folder_dir.rmdir()
