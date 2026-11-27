@@ -42,6 +42,18 @@ A 100% local, privacy-first AI media organizer that identifies characters in uns
 
 ## Quick Start
 
+### One-Click Launch (Windows)
+
+Double-click **`Start Character Sort App.bat`** in the repo folder — it installs dependencies if needed, starts the local companion server at `http://127.0.0.1:8765`, and opens the app in your browser automatically.
+
+- To also connect from your Android phone on the same Wi-Fi, double-click **`Start Character Sort App (Android LAN).bat`** instead.
+- To create a Desktop shortcut for one-click access anywhere, run:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\scripts\create_desktop_shortcut.ps1
+  ```
+
+### Manual CLI Setup
+
 ### 1. Install Dependencies (`uv` + Python 3.12)
 
 ```powershell
@@ -113,6 +125,9 @@ organizer/
   tests/
     test_server.py  # Isolated temporary-directory integration tests for companion API
   scripts/
-    deploy.ps1      # Safe GitHub push + Vercel production deploy script
-  vercel.json       # Serves static `web/` directory on Vercel
+    deploy.ps1                   # Safe GitHub push + Vercel production deploy script
+    create_desktop_shortcut.ps1  # Optional helper to create a Desktop shortcut
+  Start Character Sort App.bat   # One-click Windows launcher (starts server + opens browser)
+  Start Character Sort App (Android LAN).bat  # One-click launcher bound to 0.0.0.0 for Android
+  vercel.json                    # Serves static `web/` directory on Vercel
 ```
