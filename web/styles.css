@@ -21,8 +21,11 @@
   box-sizing: border-box;
 }
 
+html,
 body {
   margin: 0;
+  max-width: 100%;
+  overflow-x: clip;
   font-family: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
   background: var(--bg);
   color: var(--text);
@@ -286,9 +289,11 @@ body {
 /* 3-Column Organizer Cockpit */
 .organizer-workspace {
   display: grid;
-  grid-template-columns: 320px 1fr 305px;
+  grid-template-columns: minmax(250px, 300px) minmax(0, 1fr) minmax(265px, 305px);
   gap: 10px;
   padding: 10px 12px 12px;
+  width: 100%;
+  max-width: 100%;
   height: calc(100vh - 108px);
   min-height: 540px;
 }
@@ -298,7 +303,9 @@ body {
 .pane-organize {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
+  overflow: hidden;
 }
 
 .rank-controls {
@@ -439,6 +446,8 @@ body {
 
 .preview-stage {
   flex: 1;
+  min-width: 0;
+  width: 100%;
   min-height: 240px;
   background: var(--preview);
   border: 1px solid var(--border);
@@ -472,8 +481,12 @@ body {
 .filmstrip {
   display: flex;
   gap: 6px;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
   overflow-x: auto;
   padding-top: 8px;
+  padding-bottom: 6px;
   margin-top: 8px;
   border-top: 1px solid var(--border);
 }
@@ -504,6 +517,7 @@ body {
 /* Right Organize Pane */
 .pane-organize {
   overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .org-content {
@@ -511,6 +525,7 @@ body {
   flex-direction: column;
   gap: 10px;
   flex: 1;
+  min-width: 0;
 }
 
 .org-file-title {
@@ -579,6 +594,10 @@ body {
   padding: 4px 9px;
   font-size: 11px;
   cursor: pointer;
+  max-width: 100%;
+  text-align: left;
+  white-space: normal;
+  word-break: break-word;
 }
 
 .chip:hover {
@@ -1182,9 +1201,15 @@ body {
   border-left-color: var(--red);
 }
 
+@media (max-width: 1120px) {
+  .organizer-workspace {
+    grid-template-columns: 235px minmax(0, 1fr) 255px;
+  }
+}
+
 @media (max-width: 900px) {
   .organizer-workspace {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     height: auto;
   }
   .pane-preview {
@@ -1215,7 +1240,7 @@ body {
   .grid,
   .albums-grid {
     padding: 8px;
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .btn,
   .dark-input,
