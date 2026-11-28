@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from datetime import datetime
@@ -27,8 +28,9 @@ def _resolve_collision(dest: Path, src: Path) -> tuple[Path | None, str]:
     if not dest.exists():
         return dest, "move"
     try:
-        if sha256_file(dest) == sha256_file(src):
-            return None, "skip_identical_at_dest"
+        if os.stat(win_long_path(dest)).st_size == os.stat(win_long_path(src)).st_size:
+            if sha256_file(dest) == sha256_file(src):
+                return None, "skip_identical_at_dest"
     except OSError:
         pass
     stem, suffix = dest.stem, dest.suffix

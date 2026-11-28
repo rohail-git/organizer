@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import mimetypes
 import os
@@ -34,6 +35,7 @@ from .config import (
 )
 
 _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
+_PERSIST_DELAY_SEC = 0.35
 
 
 @dataclass
@@ -46,9 +48,23 @@ class AppState:
     web_dir: Path = WEB_DIR
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
-    lock: threading.Lock = field(default_factory=threading.Lock)
+    lock: threading.RLock = field(default_factory=threading.RLock)
     scan_lock: threading.Lock = field(default_factory=threading.Lock)
+    persist_lock: threading.Lock = field(default_factory=threading.Lock)
+    persist_timer: threading.Timer | None = None
     scan_state: dict[str, Any] = field(default_factory=dict)
+    cached_plan: dict[str, Any] | None = None
+    cached_undo: list[dict[str, Any]] | None = None
+    cached_dismissed: list[str] | None = None
+    cached_dismissed_set: set[str] | None = None
+    cached_recent_elsewhere: list[dict[str, str]] | None = None
+    cached_existing_folders: list[str] | None = None
+    cached_secondary_folders: list[str] | None = None
+    cached_plan_mtime_ns: int = -1
+    dirty_plan: bool = False
+    dirty_undo: bool = False
+    dirty_dismissed: bool = False
+    dirty_recent: bool = False
 
     def __post_init__(self) -> None:
         if not self.scan_state:
@@ -88,10 +104,18 @@ class AppState:
 
 def _atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+        json.dump(data, f, separators=(",", ":"))
     tmp.replace(path)
+
+
+def _file_sig(path: Path) -> tuple[int, int]:
+    try:
+        st = os.stat(win_long_path(path))
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (-1, -1)
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -107,10 +131,24 @@ def _read_json(path: Path, default: Any) -> Any:
 def _live_folders(pictures_dir: Path) -> list[str]:
     if not pictures_dir.exists():
         return []
-    return sorted(
-        (p.name for p in pictures_dir.iterdir() if p.is_dir()),
-        key=lambda s: s.lower(),
-    )
+    try:
+        with os.scandir(win_long_path(pictures_dir)) as it:
+            names = [e.name for e in it if e.is_dir(follow_symlinks=True)]
+    except OSError:
+        return []
+    return sorted(names, key=str.lower)
+
+
+def _insert_folder_sorted(folders: list[str], name: str) -> bool:
+    if name in folders:
+        return False
+    low = name.lower()
+    for i, existing in enumerate(folders):
+        if existing.lower() > low:
+            folders.insert(i, name)
+            return True
+    folders.append(name)
+    return True
 
 
 def _recompute_summary(items: list[dict[str, Any]], existing_folders: list[str]) -> dict[str, Any]:
@@ -141,6 +179,72 @@ def _safe_child_path(base_dir: Path, rel: str) -> Path | None:
         return candidate
     except Exception:
         return None
+
+
+def _fast_item_exists(base_resolved: Path, rel: str) -> bool:
+    if not rel:
+        return False
+    norm = os.path.normpath(rel.lstrip("/\\"))
+    if not norm or norm == "." or norm.startswith("..") or os.path.isabs(norm):
+        return False
+    if os.name == "nt" and ":" in norm:
+        return False
+    return os.path.isfile(win_long_path(base_resolved / norm))
+
+
+def _cancel_persist_timer(state: AppState) -> None:
+    with state.persist_lock:
+        if state.persist_timer is not None:
+            state.persist_timer.cancel()
+            state.persist_timer = None
+
+
+def _invalidate_cache(state: AppState) -> None:
+    with state.lock:
+        _cancel_persist_timer(state)
+        state.cached_plan = None
+        state.cached_undo = None
+        state.cached_dismissed = None
+        state.cached_dismissed_set = None
+        state.cached_recent_elsewhere = None
+        state.cached_existing_folders = None
+        state.cached_secondary_folders = None
+        state.cached_plan_mtime_ns = -1
+        state.dirty_plan = False
+        state.dirty_undo = False
+        state.dirty_dismissed = False
+        state.dirty_recent = False
+
+
+def _flush_dirty(state: AppState) -> None:
+    try:
+        with state.lock:
+            _cancel_persist_timer(state)
+            if state.dirty_dismissed and state.cached_dismissed is not None:
+                _atomic_write_json(state.dismissed_path, state.cached_dismissed)
+                state.dirty_dismissed = False
+            if state.dirty_recent and state.cached_recent_elsewhere is not None:
+                _atomic_write_json(state.recent_elsewhere_path, state.cached_recent_elsewhere)
+                state.dirty_recent = False
+            if state.dirty_undo and state.cached_undo is not None:
+                _atomic_write_json(state.undo_path, state.cached_undo)
+                state.dirty_undo = False
+            if state.dirty_plan and state.cached_plan is not None:
+                _atomic_write_json(state.plan_path, state.cached_plan)
+                state.cached_plan_mtime_ns = _file_sig(state.plan_path)[0]
+                state.dirty_plan = False
+    except Exception:
+        pass
+
+
+def _schedule_persist(state: AppState, delay: float = _PERSIST_DELAY_SEC) -> None:
+    with state.persist_lock:
+        if state.persist_timer is not None:
+            state.persist_timer.cancel()
+        timer = threading.Timer(delay, _flush_dirty, args=(state,))
+        timer.daemon = True
+        timer.start()
+        state.persist_timer = timer
 
 
 def _browse_directory(state: AppState, raw_path: str) -> dict[str, Any]:
@@ -217,54 +321,90 @@ def _browse_directory(state: AppState, raw_path: str) -> dict[str, Any]:
     }
 
 
+def _ensure_loaded(state: AppState, refresh_fs: bool = False) -> dict[str, Any]:
+    with state.lock:
+        disk_mtime_ns = _file_sig(state.plan_path)[0]
+        needs_reload = (
+            refresh_fs
+            or state.cached_plan is None
+            or (not state.dirty_plan and disk_mtime_ns != state.cached_plan_mtime_ns)
+        )
+        if not needs_reload:
+            return state.cached_plan  # type: ignore[return-value]
+
+        if state.dirty_plan or state.dirty_undo or state.dirty_dismissed or state.dirty_recent:
+            _flush_dirty(state)
+            disk_mtime_ns = _file_sig(state.plan_path)[0]
+
+        plan = _read_json(
+            state.plan_path,
+            {
+                "generated_at": datetime.now().isoformat(timespec="seconds"),
+                "metadata": {},
+                "summary": {"total_files": 0, "counts": {}, "proposed_new_folders": []},
+                "existing_folders": [],
+                "items": [],
+            },
+        )
+        dismissed_raw = _read_json(state.dismissed_path, [])
+        dismissed_list = [str(x) for x in dismissed_raw] if isinstance(dismissed_raw, list) else []
+        dismissed_set = set(dismissed_list)
+        existing = _live_folders(state.pictures_dir)
+        ccc_resolved = state.ccc_dir.resolve()
+
+        live_items: list[dict[str, Any]] = []
+        for it in plan.get("items", []):
+            rel = it.get("rel_path", "")
+            if not rel or rel in dismissed_set:
+                continue
+            if not _fast_item_exists(ccc_resolved, rel):
+                continue
+            if it.get("bucket") not in BUCKET_ORDER:
+                it["bucket"] = "unidentified"
+            if "subject_score" not in it:
+                legacy_keys = [k for k in list(it.keys()) if k.endswith("_score") and k != "subject_score"]
+                it["subject_score"] = it.pop(legacy_keys[0], 0.0) if legacy_keys else 0.0
+            live_items.append(it)
+
+        undo_raw = _read_json(state.undo_path, [])
+        undo_stack = undo_raw if isinstance(undo_raw, list) else []
+        secondary_folders = (
+            _live_folders(state.secondary_dir)
+            if state.secondary_dir and state.secondary_dir.is_dir()
+            else []
+        )
+        recent_elsewhere = _read_recent_elsewhere_from_disk(state)
+
+        plan["existing_folders"] = existing
+        plan["secondary_folders"] = secondary_folders
+        plan["recent_elsewhere"] = recent_elsewhere
+        plan["items"] = live_items
+        plan["summary"] = _recompute_summary(live_items, existing)
+        plan["undo_count"] = len(undo_stack)
+        plan["source_name"] = state.ccc_dir.name or str(state.ccc_dir)
+        plan["library_name"] = state.pictures_dir.name or str(state.pictures_dir)
+        plan["secondary_name"] = state.secondary_dir.name if state.secondary_dir else ""
+        plan["ccc_dir"] = str(state.ccc_dir)
+        plan["pictures_dir"] = str(state.pictures_dir)
+        plan["secondary_dir"] = str(state.secondary_dir) if state.secondary_dir else ""
+
+        state.cached_plan = plan
+        state.cached_undo = undo_stack
+        state.cached_dismissed = dismissed_list
+        state.cached_dismissed_set = dismissed_set
+        state.cached_recent_elsewhere = recent_elsewhere
+        state.cached_existing_folders = existing
+        state.cached_secondary_folders = secondary_folders
+        state.cached_plan_mtime_ns = disk_mtime_ns
+        state.dirty_plan = False
+        state.dirty_undo = False
+        state.dirty_dismissed = False
+        state.dirty_recent = False
+        return plan
+
+
 def _build_live_plan(state: AppState) -> dict[str, Any]:
-    plan = _read_json(
-        state.plan_path,
-        {
-            "generated_at": datetime.now().isoformat(timespec="seconds"),
-            "metadata": {},
-            "summary": {"total_files": 0, "counts": {}, "proposed_new_folders": []},
-            "existing_folders": [],
-            "items": [],
-        },
-    )
-    dismissed = set(_read_json(state.dismissed_path, []))
-    existing = _live_folders(state.pictures_dir)
-
-    live_items: list[dict[str, Any]] = []
-    for it in plan.get("items", []):
-        rel = it.get("rel_path", "")
-        if not rel or rel in dismissed:
-            continue
-        src = _safe_child_path(state.ccc_dir, rel)
-        if src is None or not src.is_file():
-            continue
-        if it.get("bucket") not in BUCKET_ORDER:
-            it["bucket"] = "unidentified"
-        if "subject_score" not in it:
-            legacy_keys = [k for k in list(it.keys()) if k.endswith("_score") and k != "subject_score"]
-            it["subject_score"] = it.pop(legacy_keys[0], 0.0) if legacy_keys else 0.0
-        live_items.append(it)
-
-    undo_stack = _read_json(state.undo_path, [])
-    secondary_folders = (
-        _live_folders(state.secondary_dir)
-        if state.secondary_dir and state.secondary_dir.is_dir()
-        else []
-    )
-    plan["existing_folders"] = existing
-    plan["secondary_folders"] = secondary_folders
-    plan["recent_elsewhere"] = _load_recent_elsewhere(state)
-    plan["items"] = live_items
-    plan["summary"] = _recompute_summary(live_items, existing)
-    plan["undo_count"] = len(undo_stack)
-    plan["source_name"] = state.ccc_dir.name or str(state.ccc_dir)
-    plan["library_name"] = state.pictures_dir.name or str(state.pictures_dir)
-    plan["secondary_name"] = state.secondary_dir.name if state.secondary_dir else ""
-    plan["ccc_dir"] = str(state.ccc_dir)
-    plan["pictures_dir"] = str(state.pictures_dir)
-    plan["secondary_dir"] = str(state.secondary_dir) if state.secondary_dir else ""
-    return plan
+    return _ensure_loaded(state, refresh_fs=True)
 
 
 def _save_server_state(state: AppState) -> None:
@@ -278,7 +418,7 @@ def _save_server_state(state: AppState) -> None:
     )
 
 
-def _load_recent_elsewhere(state: AppState) -> list[dict[str, str]]:
+def _read_recent_elsewhere_from_disk(state: AppState) -> list[dict[str, str]]:
     raw = _read_json(state.recent_elsewhere_path, [])
     if not isinstance(raw, list):
         return []
@@ -290,13 +430,37 @@ def _load_recent_elsewhere(state: AppState) -> list[dict[str, str]]:
     return out[:8]
 
 
-def _record_recent_elsewhere(state: AppState, dest_path: Path) -> list[dict[str, str]]:
+def _load_recent_elsewhere(state: AppState) -> list[dict[str, str]]:
+    if state.cached_recent_elsewhere is not None:
+        return state.cached_recent_elsewhere
+    out = _read_recent_elsewhere_from_disk(state)
+    state.cached_recent_elsewhere = out
+    return out
+
+
+def _record_recent_elsewhere(state: AppState, dest_path: Path, defer_write: bool = True) -> list[dict[str, str]]:
     resolved = str(dest_path.resolve())
     label = dest_path.name or resolved
     existing = [e for e in _load_recent_elsewhere(state) if e["path"].lower() != resolved.lower()]
     updated = [{"name": label, "path": resolved}, *existing][:8]
-    _atomic_write_json(state.recent_elsewhere_path, updated)
+    state.cached_recent_elsewhere = updated
+    if state.cached_plan is not None:
+        state.cached_plan["recent_elsewhere"] = updated
+    if defer_write:
+        state.dirty_recent = True
+    else:
+        _atomic_write_json(state.recent_elsewhere_path, updated)
+        state.dirty_recent = False
     return updated
+
+
+def _fast_move_file(src: Path, dest: Path) -> None:
+    src_w = win_long_path(src)
+    dest_w = win_long_path(dest)
+    try:
+        os.rename(src_w, dest_w)
+    except OSError:
+        shutil.move(src_w, dest_w)
 
 
 def _execute_single_move(
@@ -307,6 +471,8 @@ def _execute_single_move(
     target_folder: str = "",
     dest_dir_raw: str = "",
     target_root: str = "primary",
+    remove_from_plan: bool = True,
+    defer_recent_write: bool = True,
 ) -> dict[str, Any]:
     src = _safe_child_path(state.ccc_dir, rel_path)
     if src is None or not src.is_file():
@@ -335,14 +501,25 @@ def _execute_single_move(
     final_dest, status = _resolve_collision(dest_dir / src.name, src)
 
     items = plan.get("items", [])
-    item_snapshot = next((it for it in items if it.get("rel_path") == rel_path), None)
+    item_idx = -1
+    item_snapshot = None
+    for idx, it in enumerate(items):
+        if it.get("rel_path") == rel_path:
+            item_idx = idx
+            item_snapshot = it
+            break
 
     if final_dest is None:
-        plan["items"] = [it for it in items if it.get("rel_path") != rel_path]
-        dismissed = _read_json(state.dismissed_path, [])
-        if rel_path not in dismissed:
+        if remove_from_plan and item_idx >= 0:
+            items.pop(item_idx)
+        dismissed = state.cached_dismissed if state.cached_dismissed is not None else _read_json(state.dismissed_path, [])
+        if state.cached_dismissed_set is None:
+            state.cached_dismissed_set = set(dismissed)
+        if rel_path not in state.cached_dismissed_set:
             dismissed.append(rel_path)
-            _atomic_write_json(state.dismissed_path, dismissed)
+            state.cached_dismissed_set.add(rel_path)
+            state.cached_dismissed = dismissed
+            state.dirty_dismissed = True
         return {
             "ok": True,
             "skipped_identical": True,
@@ -352,8 +529,9 @@ def _execute_single_move(
             "created_folder": False,
         }
 
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    shutil.move(win_long_path(src), win_long_path(final_dest))
+    if created_folder:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+    _fast_move_file(src, final_dest)
 
     move_id = uuid.uuid4().hex[:12]
     record = {
@@ -369,14 +547,18 @@ def _execute_single_move(
         "item_snapshot": item_snapshot,
     }
     undo_stack.append(record)
-    plan["items"] = [it for it in items if it.get("rel_path") != rel_path]
+    if remove_from_plan and item_idx >= 0:
+        items.pop(item_idx)
     if is_elsewhere:
-        _record_recent_elsewhere(state, dest_dir)
+        _record_recent_elsewhere(state, dest_dir, defer_write=defer_recent_write)
     elif target_root == "secondary":
-        if folder_name not in plan.get("secondary_folders", []):
-            plan.setdefault("secondary_folders", []).append(folder_name)
-    elif folder_name not in plan.get("existing_folders", []):
-        plan.setdefault("existing_folders", []).append(folder_name)
+        sec_list = plan.setdefault("secondary_folders", [])
+        if _insert_folder_sorted(sec_list, folder_name):
+            state.cached_secondary_folders = sec_list
+    else:
+        pri_list = plan.setdefault("existing_folders", [])
+        if _insert_folder_sorted(pri_list, folder_name):
+            state.cached_existing_folders = pri_list
 
     return {
         "ok": True,
@@ -403,17 +585,20 @@ def _start_background_scan(
         if state.scan_state.get("running"):
             raise RuntimeError("Scan already in progress")
 
-        prev_source = state.ccc_dir.resolve()
-        state.ccc_dir = source_dir
-        state.pictures_dir = pictures_dir
-        if secondary_dir is not None:
-            state.secondary_dir = secondary_dir
-        _save_server_state(state)
-        if source_dir != prev_source and state.dismissed_path.exists():
-            try:
-                state.dismissed_path.unlink()
-            except OSError:
-                pass
+        with state.lock:
+            _flush_dirty(state)
+            prev_source = state.ccc_dir.resolve()
+            state.ccc_dir = source_dir
+            state.pictures_dir = pictures_dir
+            if secondary_dir is not None:
+                state.secondary_dir = secondary_dir
+            _save_server_state(state)
+            if source_dir != prev_source and state.dismissed_path.exists():
+                try:
+                    state.dismissed_path.unlink()
+                except OSError:
+                    pass
+            _invalidate_cache(state)
 
         state.scan_state = {
             "running": True,
@@ -448,6 +633,7 @@ def _start_background_scan(
                 output_dir=state.output_dir,
                 force_full=force_full,
             )
+            _invalidate_cache(state)
             with state.scan_lock:
                 state.scan_state["running"] = False
                 state.scan_state["stage"] = "done"
@@ -470,20 +656,21 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
 
     class OrganizerHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _send_cors_headers(self) -> None:
+        def _send_cors_headers(self, cache_control: str = "no-store") -> None:
             origin = self.headers.get("Origin")
             self.send_header("Access-Control-Allow-Origin", origin or "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
             self.send_header("Access-Control-Allow-Private-Network", "true")
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache_control)
 
         def _send_json(self, code: int, payload: Any) -> None:
-            body = json.dumps(payload).encode("utf-8")
+            body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
             self.send_response(code)
             self._send_cors_headers()
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -499,7 +686,13 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
             data = json.loads(raw.decode("utf-8"))
             return data if isinstance(data, dict) else {}
 
-        def _serve_file(self, file_path: Path, support_range: bool = False) -> None:
+        def _serve_file(
+            self,
+            file_path: Path,
+            support_range: bool = False,
+            cache_control: str = "no-store",
+            send_etag: bool = False,
+        ) -> None:
             if not file_path.is_file():
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "File not found"})
                 return
@@ -510,9 +703,20 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                 ctype = "application/manifest+json; charset=utf-8" if file_path.name == "manifest.json" else "application/json"
             else:
                 ctype = mime or "application/octet-stream"
-            file_size = file_path.stat().st_size
+            st = os.stat(win_long_path(file_path))
+            file_size = st.st_size
+            etag = f'"{st.st_mtime_ns}-{file_size}"' if send_etag else ""
 
             range_hdr = self.headers.get("Range") if support_range else None
+            if send_etag and not range_hdr:
+                inm = self.headers.get("If-None-Match", "").strip()
+                if inm and (inm == etag or etag in inm):
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    self._send_cors_headers(cache_control=cache_control)
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return
+
             if range_hdr:
                 m = _RANGE_RE.match(range_hdr.strip())
                 if m:
@@ -521,16 +725,18 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                     end = min(end, file_size - 1)
                     if start > end or start >= file_size:
                         self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                        self._send_cors_headers()
+                        self._send_cors_headers(cache_control=cache_control)
                         self.send_header("Content-Range", f"bytes */{file_size}")
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
                     chunk_len = end - start + 1
                     self.send_response(HTTPStatus.PARTIAL_CONTENT)
-                    self._send_cors_headers()
+                    self._send_cors_headers(cache_control=cache_control)
                     self.send_header("Content-Type", ctype)
                     self.send_header("Accept-Ranges", "bytes")
+                    if etag:
+                        self.send_header("ETag", etag)
                     self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
                     self.send_header("Content-Length", str(chunk_len))
                     self.end_headers()
@@ -546,10 +752,12 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                     return
 
             self.send_response(HTTPStatus.OK)
-            self._send_cors_headers()
+            self._send_cors_headers(cache_control=cache_control)
             self.send_header("Content-Type", ctype)
             if support_range:
                 self.send_header("Accept-Ranges", "bytes")
+            if etag:
+                self.send_header("ETag", etag)
             self.send_header("Content-Length", str(file_size))
             self.end_headers()
             with open(win_long_path(file_path), "rb") as f:
@@ -578,7 +786,7 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                 if target is None:
                     self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid thumbnail path"})
                     return
-                self._serve_file(target)
+                self._serve_file(target, cache_control="private, max-age=86400, immutable")
                 return
             if path.startswith("/api/media/"):
                 rel = unquote(path[len("/api/media/") :])
@@ -586,7 +794,12 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                 if target is None:
                     self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid media path"})
                     return
-                self._serve_file(target, support_range=True)
+                self._serve_file(
+                    target,
+                    support_range=True,
+                    cache_control="private, max-age=3600",
+                    send_etag=True,
+                )
                 return
             if path == "/api/browse":
                 qs = parse_qs(parsed.query)
@@ -604,7 +817,7 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                 return
             if path == "/api/status":
                 with state.lock:
-                    plan = _build_live_plan(state)
+                    plan = _ensure_loaded(state, refresh_fs=False)
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -624,7 +837,7 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                 return
             if path == "/api/plan":
                 with state.lock:
-                    plan = _build_live_plan(state)
+                    plan = _ensure_loaded(state, refresh_fs=True)
                     self._send_json(HTTPStatus.OK, plan)
                 return
 
@@ -655,8 +868,9 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                     return
                 with state.lock:
                     try:
-                        plan = _build_live_plan(state)
-                        undo_stack = _read_json(state.undo_path, [])
+                        plan = _ensure_loaded(state, refresh_fs=False)
+                        undo_stack = state.cached_undo if state.cached_undo is not None else []
+                        state.cached_undo = undo_stack
                         res = _execute_single_move(
                             state,
                             plan,
@@ -665,18 +879,18 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                             target_folder=target_folder,
                             dest_dir_raw=dest_dir_raw,
                             target_root=target_root,
+                            remove_from_plan=True,
+                            defer_recent_write=True,
                         )
-                        existing = _live_folders(state.pictures_dir)
-                        sec_folders = (
-                            _live_folders(state.secondary_dir)
-                            if state.secondary_dir and state.secondary_dir.is_dir()
-                            else []
-                        )
-                        plan["existing_folders"] = existing
-                        plan["secondary_folders"] = sec_folders
+                        existing = plan.get("existing_folders", [])
+                        sec_folders = plan.get("secondary_folders", [])
                         plan["summary"] = _recompute_summary(plan["items"], existing)
-                        _atomic_write_json(state.undo_path, undo_stack)
-                        _atomic_write_json(state.plan_path, plan)
+                        plan["undo_count"] = len(undo_stack)
+                        state.dirty_plan = True
+                        if not res.get("skipped_identical"):
+                            state.dirty_undo = True
+                        _schedule_persist(state)
+                        res["folders_changed"] = bool(res.get("created_folder"))
                         res["undo_count"] = len(undo_stack)
                         res["summary"] = plan["summary"]
                         res["existing_folders"] = existing
@@ -697,11 +911,14 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "moves list required"})
                     return
                 with state.lock:
-                    plan = _build_live_plan(state)
-                    undo_stack = _read_json(state.undo_path, [])
+                    plan = _ensure_loaded(state, refresh_fs=False)
+                    undo_stack = state.cached_undo if state.cached_undo is not None else []
+                    state.cached_undo = undo_stack
                     moved: list[dict[str, Any]] = []
                     skipped: list[dict[str, Any]] = []
                     errors: list[dict[str, Any]] = []
+                    done_rels: set[str] = set()
+                    any_created = False
                     for entry in moves:
                         rp = str(entry.get("rel_path", "")).strip()
                         tf = str(entry.get("target_folder", "")).strip()
@@ -712,25 +929,37 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                             continue
                         try:
                             r = _execute_single_move(
-                                state, plan, undo_stack, rp, target_folder=tf, dest_dir_raw=dd, target_root=tr
+                                state,
+                                plan,
+                                undo_stack,
+                                rp,
+                                target_folder=tf,
+                                dest_dir_raw=dd,
+                                target_root=tr,
+                                remove_from_plan=False,
+                                defer_recent_write=True,
                             )
+                            done_rels.add(rp)
+                            if r.get("created_folder"):
+                                any_created = True
                             if r.get("skipped_identical"):
                                 skipped.append(r)
                             else:
                                 moved.append(r)
                         except Exception as exc:
                             errors.append({"rel_path": rp, "error": str(exc)})
-                    existing = _live_folders(state.pictures_dir)
-                    sec_folders = (
-                        _live_folders(state.secondary_dir)
-                        if state.secondary_dir and state.secondary_dir.is_dir()
-                        else []
-                    )
-                    plan["existing_folders"] = existing
-                    plan["secondary_folders"] = sec_folders
+                    if done_rels:
+                        plan["items"] = [it for it in plan.get("items", []) if it.get("rel_path") not in done_rels]
+                    existing = plan.get("existing_folders", [])
+                    sec_folders = plan.get("secondary_folders", [])
                     plan["summary"] = _recompute_summary(plan["items"], existing)
-                    _atomic_write_json(state.undo_path, undo_stack)
-                    _atomic_write_json(state.plan_path, plan)
+                    plan["undo_count"] = len(undo_stack)
+                    if done_rels:
+                        state.dirty_plan = True
+                    if moved:
+                        state.dirty_undo = True
+                    if done_rels or moved:
+                        _schedule_persist(state)
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -738,6 +967,7 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                             "moved": moved,
                             "skipped": skipped,
                             "errors": errors,
+                            "folders_changed": any_created,
                             "undo_count": len(undo_stack),
                             "summary": plan["summary"],
                             "existing_folders": existing,
@@ -749,6 +979,7 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/config":
                 with state.lock:
+                    _flush_dirty(state)
                     raw_src = str(body.get("source_dir", state.ccc_dir)).strip()
                     raw_pic = str(body.get("pictures_dir", state.pictures_dir)).strip()
                     has_sec = "secondary_dir" in body
@@ -777,14 +1008,17 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                     state.pictures_dir = pic_dir.resolve()
                     state.secondary_dir = sec_res
                     _save_server_state(state)
-                    plan = _build_live_plan(state)
+                    _invalidate_cache(state)
+                    plan = _ensure_loaded(state, refresh_fs=True)
                     self._send_json(HTTPStatus.OK, {"ok": True, **plan})
                 return
 
             if path == "/api/undo":
                 req_id = body.get("id")
                 with state.lock:
-                    undo_stack = _read_json(state.undo_path, [])
+                    plan = _ensure_loaded(state, refresh_fs=False)
+                    undo_stack = state.cached_undo if state.cached_undo is not None else []
+                    state.cached_undo = undo_stack
                     if not undo_stack:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Nothing to undo"})
                         return
@@ -799,40 +1033,52 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                     src = Path(rec["src"])
                     dest = Path(rec["dest"])
                     if not dest.exists():
-                        _atomic_write_json(state.undo_path, undo_stack)
+                        plan["undo_count"] = len(undo_stack)
+                        state.dirty_undo = True
+                        _schedule_persist(state)
                         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Destination missing: {dest}"})
                         return
                     src.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(win_long_path(dest), win_long_path(src))
+                    _fast_move_file(dest, src)
+                    removed_folder = False
                     if rec.get("created_folder"):
                         folder_dir = Path(rec["dest_dir"]) if rec.get("dest_dir") else (state.pictures_dir / rec["target_folder"])
                         try:
                             if folder_dir.exists() and not any(folder_dir.iterdir()):
                                 folder_dir.rmdir()
+                                removed_folder = True
                         except OSError:
                             pass
 
-                    plan = _build_live_plan(state)
+                    existing = plan.get("existing_folders", [])
+                    sec_folders = plan.get("secondary_folders", [])
+                    if removed_folder:
+                        t_folder = rec.get("target_folder")
+                        t_root = rec.get("target_root", "primary")
+                        if t_root == "secondary" and t_folder in sec_folders:
+                            sec_folders = [f for f in sec_folders if f != t_folder]
+                            plan["secondary_folders"] = sec_folders
+                            state.cached_secondary_folders = sec_folders
+                        elif t_root == "primary" and t_folder in existing:
+                            existing = [f for f in existing if f != t_folder]
+                            plan["existing_folders"] = existing
+                            state.cached_existing_folders = existing
+
                     snap = rec.get("item_snapshot")
                     if snap and not any(it.get("rel_path") == snap.get("rel_path") for it in plan["items"]):
                         plan["items"].insert(0, snap)
-                    existing = _live_folders(state.pictures_dir)
-                    sec_folders = (
-                        _live_folders(state.secondary_dir)
-                        if state.secondary_dir and state.secondary_dir.is_dir()
-                        else []
-                    )
-                    plan["existing_folders"] = existing
-                    plan["secondary_folders"] = sec_folders
                     plan["summary"] = _recompute_summary(plan["items"], existing)
-                    _atomic_write_json(state.undo_path, undo_stack)
-                    _atomic_write_json(state.plan_path, plan)
+                    plan["undo_count"] = len(undo_stack)
+                    state.dirty_plan = True
+                    state.dirty_undo = True
+                    _schedule_persist(state)
                     self._send_json(
                         HTTPStatus.OK,
                         {
                             "ok": True,
                             "restored": snap,
                             "rel_path": rec["rel_path"],
+                            "folders_changed": removed_folder,
                             "undo_count": len(undo_stack),
                             "summary": plan["summary"],
                             "existing_folders": existing,
@@ -847,12 +1093,20 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "rel_path required"})
                     return
                 with state.lock:
-                    dismissed = _read_json(state.dismissed_path, [])
-                    if rel_path not in dismissed:
+                    plan = _ensure_loaded(state, refresh_fs=False)
+                    dismissed = state.cached_dismissed if state.cached_dismissed is not None else []
+                    if state.cached_dismissed_set is None:
+                        state.cached_dismissed_set = set(dismissed)
+                    if rel_path not in state.cached_dismissed_set:
                         dismissed.append(rel_path)
-                        _atomic_write_json(state.dismissed_path, dismissed)
-                    plan = _build_live_plan(state)
-                    _atomic_write_json(state.plan_path, plan)
+                        state.cached_dismissed_set.add(rel_path)
+                        state.cached_dismissed = dismissed
+                        state.dirty_dismissed = True
+                    plan["items"] = [it for it in plan.get("items", []) if it.get("rel_path") != rel_path]
+                    existing = plan.get("existing_folders", [])
+                    plan["summary"] = _recompute_summary(plan["items"], existing)
+                    state.dirty_plan = True
+                    _schedule_persist(state)
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -912,9 +1166,19 @@ def make_handler(state: AppState) -> type[BaseHTTPRequestHandler]:
     return OrganizerHandler
 
 
+class _OrganizerHTTPServer(ThreadingHTTPServer):
+    def __init__(self, state: AppState) -> None:
+        self.app_state = state
+        super().__init__((state.host, state.port), make_handler(state))
+
+    def server_close(self) -> None:
+        _flush_dirty(self.app_state)
+        super().server_close()
+
+
 def create_server(state: AppState) -> ThreadingHTTPServer:
     """Create the `ThreadingHTTPServer` instance bound to `state.host` and `state.port`."""
-    return ThreadingHTTPServer((state.host, state.port), make_handler(state))
+    return _OrganizerHTTPServer(state)
 
 
 def _detect_lan_ip() -> str | None:
@@ -955,6 +1219,7 @@ def run_server(
         host=host,
         port=port,
     )
+    atexit.register(_flush_dirty, state)
     server = create_server(state)
     local_url = f"http://{'127.0.0.1' if host == '0.0.0.0' else host}:{port}"
     print(f"Organizer companion server running at {local_url}")

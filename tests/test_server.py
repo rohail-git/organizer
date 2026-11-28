@@ -454,6 +454,57 @@ class CompanionServerTests(unittest.TestCase):
         self.assertTrue((secondary_dir / "Existing Alt" / "batch1.jpg").is_file())
         self.assertTrue((secondary_dir / "Existing Alt" / "batch2.jpg").is_file())
 
+    def test_fast_move_caching_headers_and_persistence_flush(self) -> None:
+        from organizer.server import _flush_dirty
+
+        # Media route returns Cache-Control and ETag, supporting 304 Not Modified
+        code, hdrs, _ = self._request("GET", "/api/media/raven1.jpg")
+        self.assertEqual(code, 200)
+        self.assertIn("max-age=", hdrs.get("Cache-Control", ""))
+        etag = hdrs.get("ETag", "")
+        self.assertTrue(etag)
+
+        with self.assertRaises(HTTPError) as ctx304:
+            self._request("GET", "/api/media/raven1.jpg", headers={"If-None-Match": etag})
+        self.assertEqual(ctx304.exception.code, 304)
+
+        # /api/plan stays non-cached
+        _, plan_hdrs, _ = self._request("GET", "/api/plan")
+        self.assertEqual(plan_hdrs.get("Cache-Control"), "no-store")
+
+        # Rapid back-to-back moves track folders_changed and debounce persistence
+        _, _, m1_raw = self._request(
+            "POST", "/api/move", {"rel_path": "raven1.jpg", "target_folder": "Raven DC"}
+        )
+        m1 = json.loads(m1_raw)
+        self.assertFalse(m1["folders_changed"])
+
+        _, _, m2_raw = self._request(
+            "POST", "/api/move", {"rel_path": "kula1.jpg", "target_folder": "Kula Diamond"}
+        )
+        m2 = json.loads(m2_raw)
+        self.assertTrue(m2["folders_changed"])
+
+        _, _, m3_raw = self._request(
+            "POST", "/api/move", {"rel_path": "batch1.jpg", "target_folder": "Raven DC"}
+        )
+        m3 = json.loads(m3_raw)
+        self.assertEqual(m3["undo_count"], 3)
+
+        # Undo restores last move accurately from in-memory stack
+        _, _, u_raw = self._request("POST", "/api/undo", {})
+        u_data = json.loads(u_raw)
+        self.assertEqual(u_data["rel_path"], "batch1.jpg")
+        self.assertEqual(u_data["undo_count"], 2)
+        self.assertTrue((self.ccc_dir / "batch1.jpg").is_file())
+
+        # Flushing persists compact updated plan.json and undo_live.json cleanly to disk
+        _flush_dirty(self.server.app_state)
+        persisted_plan = json.loads((self.out_dir / "plan.json").read_text(encoding="utf-8"))
+        persisted_undo = json.loads((self.out_dir / "undo_live.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(persisted_plan["items"]), 2)
+        self.assertEqual(len(persisted_undo), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

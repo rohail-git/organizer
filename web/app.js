@@ -56,6 +56,13 @@
   let chunkSelected = new Set();
   let scanPollTimer = null;
 
+  // Fast move queue & image prefetch cache
+  let moveChain = Promise.resolve();
+  let pendingMoveCount = 0;
+  const inFlightRels = new Set();
+  const prefetchedUrls = new Map();
+  let lastFilmstripSignature = "";
+
   const el = (id) => document.getElementById(id);
 
   function esc(str) {
@@ -189,8 +196,32 @@
     return `${apiBase}/api/media/${encoded}`;
   }
 
+  function prefetchUpcoming(queue, idx) {
+    if (demoMode || !queue || !queue.length) return;
+    const offsets = [1, 2, 3, -1];
+    for (const off of offsets) {
+      const targetIdx = idx + off;
+      if (targetIdx < 0 || targetIdx >= queue.length) continue;
+      const it = queue[targetIdx];
+      if (!it || it.is_video) continue;
+      const url = fullMediaUrl(it.rel_path);
+      if (!url || prefetchedUrls.has(url)) continue;
+      const img = new Image();
+      img.decoding = "async";
+      img.src = url;
+      prefetchedUrls.set(url, img);
+      if (prefetchedUrls.size > 16) {
+        const oldestKey = prefetchedUrls.keys().next().value;
+        prefetchedUrls.delete(oldestKey);
+      }
+    }
+  }
+
   function showToast(message, options = {}) {
     const container = el("toastContainer");
+    while (container.children.length >= 2) {
+      container.firstElementChild.remove();
+    }
     const toast = document.createElement("div");
     toast.className = "toast" + (options.error ? " error" : "");
     const textSpan = document.createElement("span");
@@ -211,7 +242,7 @@
     container.appendChild(toast);
     setTimeout(() => {
       toast.remove();
-    }, 5500);
+    }, 3500);
   }
 
   function setStatus(mode, text) {
@@ -800,8 +831,10 @@
       let folderLabel = destDir;
       if (demoMode) {
         demoUndoStack.push({ item: { ...item }, target_folder: destDir });
+        advanceOrganizerAfterRemoval(item.rel_path);
         plan.items = plan.items.filter((x) => x.rel_path !== item.rel_path);
       } else {
+        await moveChain.catch(() => {});
         const res = await fetch(`${apiBase}/api/move`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -815,6 +848,7 @@
         if (Array.isArray(data.recent_elsewhere)) {
           plan.recent_elsewhere = data.recent_elsewhere;
         }
+        advanceOrganizerAfterRemoval(item.rel_path);
         plan.items = plan.items.filter((x) => x.rel_path !== item.rel_path);
       }
 
@@ -823,7 +857,7 @@
       setTimeout(() => {
         updateHeaderCounts();
         renderView();
-      }, card ? 180 : 0);
+      }, card ? 110 : 0);
       showToast(`Moved ${item.rel_path} → ${folderLabel}`, {
         undoId,
         demoUndo: demoMode,
@@ -913,81 +947,174 @@
     await executeRawBatch(moves, `chunk (${moves.length} files)`);
   }
 
+  function insertSortedFolder(list, name) {
+    if (!name || list.includes(name)) return false;
+    list.push(name);
+    list.sort((a, b) => a.localeCompare(b));
+    return true;
+  }
+
+  function advanceOrganizerAfterRemoval(relPath) {
+    if (viewMode !== "organizer") return;
+    const { activeCol, queue } = getOrganizerState();
+    const idx = queue.findIndex((x) => x.rel_path === relPath);
+    if (idx < 0) return;
+    const nextItem = queue[idx + 1] || queue[idx - 1] || null;
+    activeItemRel = nextItem ? nextItem.rel_path : null;
+    if (activeCol && queue.length <= 1) {
+      activeCollectionKey = null;
+    }
+  }
+
   // --- Core Move, Skip, Undo, Batch ---
-  async function moveSingleItem(item, targetFolder, targetRoot = "primary", card = null) {
+  function moveSingleItem(item, targetFolder, targetRoot = "primary", card = null) {
     const dest = String(targetFolder || "").trim();
     if (!dest) {
       showToast("Enter or pick a flat subfolder first.", { error: true });
       return false;
     }
-
-    try {
-      let undoId = null;
-      if (demoMode) {
-        demoUndoStack.push({ item: { ...item }, target_folder: dest, target_root: targetRoot });
-        const list = targetRoot === "secondary" ? plan.secondary_folders : plan.existing_folders;
-        if (!list.includes(dest)) {
-          list.push(dest);
-          list.sort((a, b) => a.localeCompare(b));
-        }
-        plan.items = plan.items.filter((x) => x.rel_path !== item.rel_path);
-      } else {
-        const res = await fetch(`${apiBase}/api/move`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            rel_path: item.rel_path,
-            target_folder: dest,
-            target_root: targetRoot,
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
-        undoId = data.id || null;
-        if (Array.isArray(data.existing_folders)) plan.existing_folders = data.existing_folders;
-        if (Array.isArray(data.secondary_folders)) plan.secondary_folders = data.secondary_folders;
-        plan.undo_count = data.undo_count ?? plan.undo_count;
-        plan.items = plan.items.filter((x) => x.rel_path !== item.rel_path);
-      }
-
-      if (card) card.classList.add("removing");
-      setTimeout(() => {
-        populateDatalists();
-        updateHeaderCounts();
-        renderView();
-      }, card ? 180 : 0);
-
-      showToast(`Moved ${item.rel_path} → ${dest}`, {
-        undoId,
-        demoUndo: demoMode,
-      });
-      return true;
-    } catch (err) {
-      showToast(`Move failed: ${err.message}`, { error: true });
+    if (inFlightRels.has(item.rel_path)) {
       return false;
     }
+
+    const prevAlbum = item._album || albumKeyForItem(item);
+    advanceOrganizerAfterRemoval(item.rel_path);
+
+    const targetList =
+      targetRoot === "secondary" ? plan.secondary_folders : plan.existing_folders;
+    const addedNewFolder = insertSortedFolder(targetList, dest);
+    plan.items = plan.items.filter((x) => x.rel_path !== item.rel_path);
+    if (!demoMode) {
+      plan.undo_count = (plan.undo_count || 0) + 1;
+    }
+
+    if (card && viewMode !== "organizer") {
+      card.classList.add("removing");
+      setTimeout(() => {
+        if (addedNewFolder) populateDatalists();
+        updateHeaderCounts();
+        if (card.parentElement && card.parentElement.children.length > 1) {
+          card.remove();
+          if (viewMode === "albums" && openAlbumKey !== null) {
+            const left = filteredItems().filter(
+              (it) => (it._album || albumKeyForItem(it)) === openAlbumKey
+            ).length;
+            el("albumCountBadge").textContent = `${left} item${left === 1 ? "" : "s"}`;
+          }
+        } else {
+          renderView();
+        }
+      }, 110);
+    } else {
+      if (addedNewFolder) populateDatalists();
+      updateHeaderCounts();
+      renderView();
+    }
+
+    if (demoMode) {
+      demoUndoStack.push({ item: { ...item }, target_folder: dest, target_root: targetRoot });
+      updateHeaderCounts();
+      showToast(`Moved ${item.rel_path} → ${dest}`, { demoUndo: true });
+      return true;
+    }
+
+    inFlightRels.add(item.rel_path);
+    pendingMoveCount += 1;
+    moveChain = moveChain
+      .catch(() => {})
+      .then(async () => {
+        try {
+          const res = await fetch(`${apiBase}/api/move`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              rel_path: item.rel_path,
+              target_folder: dest,
+              target_root: targetRoot,
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+          if (data.folders_changed) {
+            if (Array.isArray(data.existing_folders)) plan.existing_folders = data.existing_folders;
+            if (Array.isArray(data.secondary_folders)) plan.secondary_folders = data.secondary_folders;
+            populateDatalists();
+          }
+          pendingMoveCount = Math.max(0, pendingMoveCount - 1);
+          inFlightRels.delete(item.rel_path);
+          if (pendingMoveCount === 0) {
+            plan.undo_count = data.undo_count ?? plan.undo_count;
+            updateHeaderCounts();
+          }
+          showToast(`Moved ${item.rel_path} → ${dest}`, {
+            undoId: data.id || null,
+          });
+        } catch (err) {
+          pendingMoveCount = Math.max(0, pendingMoveCount - 1);
+          inFlightRels.delete(item.rel_path);
+          if (!plan.items.some((x) => x.rel_path === item.rel_path)) {
+            item._album = prevAlbum;
+            plan.items.unshift(item);
+          }
+          plan.undo_count = Math.max(0, (plan.undo_count || 1) - 1);
+          activeCollectionKey = prevAlbum;
+          activeItemRel = item.rel_path;
+          updateHeaderCounts();
+          renderView();
+          showToast(`Move failed: ${err.message}`, { error: true });
+        }
+      });
+    return true;
   }
 
-  async function handleDismiss(item, card = null) {
-    try {
-      if (!demoMode) {
-        const res = await fetch(`${apiBase}/api/dismiss`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ rel_path: item.rel_path }),
-        });
-        const data = await res.json();
-        if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      }
-      plan.items = plan.items.filter((x) => x.rel_path !== item.rel_path);
-      if (card) card.classList.add("removing");
+  function handleDismiss(item, card = null) {
+    if (inFlightRels.has(item.rel_path)) return;
+    const prevAlbum = item._album || albumKeyForItem(item);
+    advanceOrganizerAfterRemoval(item.rel_path);
+    plan.items = plan.items.filter((x) => x.rel_path !== item.rel_path);
+
+    if (card && viewMode !== "organizer") {
+      card.classList.add("removing");
       setTimeout(() => {
         updateHeaderCounts();
-        renderView();
-      }, card ? 160 : 0);
-    } catch (err) {
-      showToast(`Skip failed: ${err.message}`, { error: true });
+        if (card.parentElement && card.parentElement.children.length > 1) {
+          card.remove();
+        } else {
+          renderView();
+        }
+      }, 110);
+    } else {
+      updateHeaderCounts();
+      renderView();
     }
+
+    if (demoMode) return;
+    inFlightRels.add(item.rel_path);
+    moveChain = moveChain
+      .catch(() => {})
+      .then(async () => {
+        try {
+          const res = await fetch(`${apiBase}/api/dismiss`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ rel_path: item.rel_path }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+          inFlightRels.delete(item.rel_path);
+        } catch (err) {
+          inFlightRels.delete(item.rel_path);
+          if (!plan.items.some((x) => x.rel_path === item.rel_path)) {
+            item._album = prevAlbum;
+            plan.items.unshift(item);
+          }
+          activeCollectionKey = prevAlbum;
+          activeItemRel = item.rel_path;
+          updateHeaderCounts();
+          renderView();
+          showToast(`Skip failed: ${err.message}`, { error: true });
+        }
+      });
   }
 
   async function handleUndo(moveId = null) {
@@ -1004,6 +1131,7 @@
         showToast(`Restored ${rec.item.rel_path}`);
         return;
       }
+      await moveChain.catch(() => {});
       const res = await fetch(`${apiBase}/api/undo`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1017,10 +1145,12 @@
         activeCollectionKey = data.restored._album;
         activeItemRel = data.restored.rel_path;
       }
-      if (Array.isArray(data.existing_folders)) plan.existing_folders = data.existing_folders;
-      if (Array.isArray(data.secondary_folders)) plan.secondary_folders = data.secondary_folders;
+      if (data.folders_changed) {
+        if (Array.isArray(data.existing_folders)) plan.existing_folders = data.existing_folders;
+        if (Array.isArray(data.secondary_folders)) plan.secondary_folders = data.secondary_folders;
+        populateDatalists();
+      }
       plan.undo_count = data.undo_count ?? 0;
-      populateDatalists();
       updateHeaderCounts();
       renderView();
       showToast(`Restored ${data.rel_path}`);
@@ -1052,6 +1182,7 @@
         return;
       }
 
+      await moveChain.catch(() => {});
       const res = await fetch(`${apiBase}/api/move-batch`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1064,11 +1195,13 @@
         ...(data.skipped || []).map((x) => x.rel_path),
       ]);
       plan.items = plan.items.filter((x) => !doneSet.has(x.rel_path));
-      if (Array.isArray(data.existing_folders)) plan.existing_folders = data.existing_folders;
-      if (Array.isArray(data.secondary_folders)) plan.secondary_folders = data.secondary_folders;
+      if (data.folders_changed) {
+        if (Array.isArray(data.existing_folders)) plan.existing_folders = data.existing_folders;
+        if (Array.isArray(data.secondary_folders)) plan.secondary_folders = data.secondary_folders;
+        populateDatalists();
+      }
       if (Array.isArray(data.recent_elsewhere)) plan.recent_elsewhere = data.recent_elsewhere;
       plan.undo_count = data.undo_count ?? plan.undo_count;
-      populateDatalists();
       updateHeaderCounts();
       renderView();
       showToast(
@@ -1152,9 +1285,10 @@
     const stage = el("previewStage");
     const strip = el("previewFilmstrip");
     stage.innerHTML = "";
-    strip.innerHTML = "";
 
     if (!currentItem) {
+      lastFilmstripSignature = "";
+      strip.innerHTML = "";
       stage.innerHTML =
         '<div class="preview-placeholder">Scan a folder or pick a collection on the left to begin.</div>';
       strip.classList.add("hidden");
@@ -1178,6 +1312,7 @@
       stage.appendChild(vid);
     } else {
       const img = document.createElement("img");
+      img.decoding = "async";
       img.src = fullMediaUrl(currentItem.rel_path) || mediaUrl(currentItem.thumb_rel);
       img.alt = currentItem.rel_path;
       img.onerror = () => {
@@ -1187,28 +1322,60 @@
       stage.appendChild(img);
     }
 
+    prefetchUpcoming(queue, idx);
+
     if (queue.length > 1) {
       strip.classList.remove("hidden");
-      const sFrag = document.createDocumentFragment();
-      for (const qItem of queue.slice(0, 60)) {
-        const tb = document.createElement("button");
-        tb.type = "button";
-        tb.className = "film-thumb" + (qItem.rel_path === currentItem.rel_path ? " active" : "");
-        tb.title = qItem.rel_path;
-        if (qItem.thumb_rel) {
-          const im = document.createElement("img");
-          im.loading = "lazy";
-          im.src = mediaUrl(qItem.thumb_rel);
-          tb.appendChild(im);
+      const stripSlice = queue.slice(0, 60);
+      const stripSig = `${activeCollectionKey || ""}::${stripSlice.map((x) => x.rel_path).join("|")}`;
+      let activeThumbBtn = null;
+      if (stripSig === lastFilmstripSignature && strip.children.length === stripSlice.length) {
+        for (const node of strip.children) {
+          const isActive = node.dataset.rel === currentItem.rel_path;
+          node.classList.toggle("active", isActive);
+          if (isActive) activeThumbBtn = node;
         }
-        tb.addEventListener("click", () => {
-          activeItemRel = qItem.rel_path;
-          renderOrganizer();
-        });
-        sFrag.appendChild(tb);
+      } else {
+        const existingByRel = new Map();
+        for (const child of Array.from(strip.children)) {
+          if (child.dataset && child.dataset.rel) {
+            existingByRel.set(child.dataset.rel, child);
+          }
+        }
+        const sFrag = document.createDocumentFragment();
+        for (const qItem of stripSlice) {
+          let tb = existingByRel.get(qItem.rel_path);
+          if (!tb) {
+            tb = document.createElement("button");
+            tb.type = "button";
+            tb.dataset.rel = qItem.rel_path;
+            tb.title = qItem.rel_path;
+            if (qItem.thumb_rel) {
+              const im = document.createElement("img");
+              im.loading = "lazy";
+              im.decoding = "async";
+              im.src = mediaUrl(qItem.thumb_rel);
+              tb.appendChild(im);
+            }
+            tb.addEventListener("click", () => {
+              activeItemRel = qItem.rel_path;
+              renderOrganizer();
+            });
+          }
+          const isActive = qItem.rel_path === currentItem.rel_path;
+          tb.className = "film-thumb" + (isActive ? " active" : "");
+          if (isActive) activeThumbBtn = tb;
+          sFrag.appendChild(tb);
+        }
+        strip.replaceChildren(sFrag);
+        lastFilmstripSignature = stripSig;
       }
-      strip.appendChild(sFrag);
+      if (activeThumbBtn) {
+        activeThumbBtn.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
     } else {
+      lastFilmstripSignature = "";
+      strip.innerHTML = "";
       strip.classList.add("hidden");
     }
 
